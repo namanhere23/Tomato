@@ -3,14 +3,16 @@ import { randomUUID } from 'node:crypto';
 import { setTimeout as wait } from 'node:timers/promises';
 import { parseArgs } from 'node:util';
 import type { Pool } from 'pg';
+import { remoteTransport } from './transport.js';
 import { buildApi } from '../src/api.js';
 import { openDb,migrate } from '../src/db.js';
 import { runWorker } from '../src/dispatch.js';
-import { client,type OrderResult } from './client.js';
+import { client,HttpFailure,type ClientTransport,type OrderResult } from './client.js';
 
 const { values } = parseArgs({ options:{
   orders:{ type:'string',default:'200' },riders:{ type:'string',default:'100' },
-  seconds:{ type:'string',default:'90' },local:{ type:'boolean',default:false }
+  seconds:{ type:'string',default:'90' },local:{ type:'boolean',default:false },
+  lat:{ type:'string',default:'12.9716' },lng:{ type:'string',default:'77.5946' }
 } });
 const count = Number(values.orders);
 const riders = Number(values.riders);
@@ -19,10 +21,15 @@ assert.ok(Number.isInteger(count) && count > 0 && count <= 1000,'Invalid order c
 assert.ok(Number.isInteger(riders) && riders > 0 && riders <= 500,'Invalid rider count');
 assert.ok(Number.isInteger(seconds) && seconds >= 30 && seconds <= 1800,'Invalid duration');
 const secret = process.env.PAYMENT_WEBHOOK_SECRET ?? 'whsec_aiopen_r2_test';
-const near = { lat:12.9716,lng:77.5946 };
+const near = { lat:Number(values.lat),lng:Number(values.lng) };
+assert.ok(Number.isFinite(near.lat) && Math.abs(near.lat) <= 89.98 &&
+  Number.isFinite(near.lng) && Math.abs(near.lng) <= 179.98,'Invalid simulator pickup coordinates');
+const deliveryPoint = { lat:near.lat+0.01,lng:near.lng+0.01 };
+const locationInterval = 5000;
+const offerInterval = 2500;
 
-async function scenario(base:string, db?:Pool) {
-  const api = client(base,secret);
+async function scenario(base:string, db?:Pool, transport?:ClientTransport) {
+  const api = client(base,secret,transport);
   const actors = await api.actors({ riders,customers:1,restaurants:1,near,rider_capacity:2 });
   const customer = actors.customers[0];
   const restaurant = actors.restaurants[0];
@@ -31,6 +38,7 @@ async function scenario(base:string, db?:Pool) {
   const spread = (seconds-20)*1000/Math.max(1,count-1);
   const stop = new AbortController();
   const assignments = new Map<string,string>();
+  const scenarioOrders = new Set<string>();
   const readyOrders:OrderResult[] = [];
   const streams:Promise<void>[] = [];
   const tracking = new Map<string,{ movement:boolean; etaChanged:boolean; terminal:boolean }>();
@@ -38,6 +46,7 @@ async function scenario(base:string, db?:Pool) {
   const etaLag:number[] = [];
   const pingMs:number[] = [];
   let completed = 0;
+  let expiredOffers = 0;
 
   function recordFailure(error:unknown): never {
     stop.abort(error);
@@ -82,28 +91,40 @@ async function scenario(base:string, db?:Pool) {
     }
   }
 
-  const motion = (async () => {
+  const motion = Promise.all(actors.riders.map(async (rider,index) => {
+    await pause(locationInterval*index/actors.riders.length);
     let tick = 0;
     while (!stop.signal.aborted) {
       const started = performance.now();
-      await Promise.all(actors.riders.map(async (rider,index) => {
-        const begin = performance.now();
-        await api.ping(rider,{
-          lat:near.lat + 0.004*Math.sin(index+tick*0.7),
-          lng:near.lng + 0.004*Math.cos(index+tick*0.7)
-        });
-        pingMs.push(performance.now()-begin);
-      }));
+      await api.ping(rider,{
+        lat:near.lat + 0.004*Math.sin(index+tick*0.7),
+        lng:near.lng + 0.004*Math.cos(index+tick*0.7)
+      });
       tick++;
-      await pause(Math.max(0,5000-(performance.now()-started)));
+      const elapsed = performance.now()-started;
+      pingMs.push(elapsed);
+      await pause(Math.max(0,locationInterval-elapsed));
     }
-  })().catch(recordFailure);
+  })).catch(recordFailure);
 
-  const fulfillment = actors.riders.map(async rider => {
+  const fulfillment = actors.riders.map(async (rider,index) => {
+    await pause(offerInterval*index/actors.riders.length);
     while (!stop.signal.aborted) {
+      if (assignments.size === readyOrders.length) {
+        await pause(offerInterval);
+        continue;
+      }
       const { offers } = await api.offers(rider);
-      await Promise.all(offers.map(async offer => {
-        const result = await api.accept(rider,offer);
+      const ownOffers = offers.filter(offer => scenarioOrders.has(offer.order_id));
+      await Promise.all(ownOffers.map(async offer => {
+        const result = await api.accept(rider,offer).catch(error => {
+          if (error instanceof HttpFailure && error.status === 409 && error.data.error?.code === 'OFFER_EXPIRED') {
+            expiredOffers++;
+            return;
+          }
+          throw error;
+        });
+        if (!result) return;
         assert.equal(result.order_id,offer.order_id);
         assert.equal(result.rider_id,rider.id);
         assert.ok(!assignments.has(offer.order_id),`Duplicate assignment for ${offer.order_id}`);
@@ -117,14 +138,15 @@ async function scenario(base:string, db?:Pool) {
         }).catch(error => stop.abort(error)).finally(() => deliveries.delete(offer.order_id));
         deliveries.set(offer.order_id,delivery);
       }));
-      await pause(350);
+      await pause(offerInterval);
     }
   });
   const consumers = Promise.all(fulfillment).catch(recordFailure);
   const producer = Promise.all(Array.from({ length:count },async (_,index) => {
     await pause(spread*index);
     if (stop.signal.aborted) return;
-    const order = await api.create(customer,restaurant);
+    const order = await api.create(customer,restaurant,undefined,deliveryPoint);
+    scenarioOrders.add(order.id);
     await subscribe(order);
     await api.payment(order);
     await api.status(restaurant,order.id,'ACCEPTED');
@@ -134,6 +156,10 @@ async function scenario(base:string, db?:Pool) {
   // Observe all independently started tasks immediately so a failure stops the run.
   void Promise.allSettled([producer,motion,consumers]);
 
+  const progress = () => console.error(
+    `After ${Math.round((performance.now()-clock)/1000)}s: ${readyOrders.length}/${count} ready, ${assignments.size} assigned, ${completed} delivered, ${expiredOffers} expired offers`
+  );
+  const timer = setInterval(progress,15000);
   try {
     while (completed < count && !stop.signal.aborted && performance.now() < deadline) await pause(150);
     if (stop.signal.aborted) throw stop.signal.reason;
@@ -191,10 +217,14 @@ async function scenario(base:string, db?:Pool) {
     const p95 = (samples:number[]) => Number(samples.sort((a,b)=>a-b)[Math.ceil(samples.length*.95)-1]?.toFixed(1));
     console.log(JSON.stringify({
       orders:count,riders,seconds:Number(((performance.now()-clock)/1000).toFixed(2)),
-      completed,tracking_samples:tracking.size,pings:pingMs.length,p95_ping_ms:p95(pingMs),
+      completed,expired_offers:expiredOffers,tracking_samples:tracking.size,pings:pingMs.length,p95_ping_ms:p95(pingMs),
       p95_movement_sse_ms:p95(etaLag),database_audit:db ? audit : 'unavailable in remote mode'
     },null,2));
+  } catch (error) {
+    progress();
+    throw error;
   } finally {
+    clearInterval(timer);
     stop.abort();
     await Promise.allSettled([producer,motion,consumers,...fulfillment,...streams,...deliveries.values()]);
   }
@@ -205,7 +235,7 @@ if (values.local) {
   assert.ok(url,'Set TEST_DATABASE_URL or DATABASE_URL for a PostgreSQL/PostGIS instance');
   const schema = `tomato_sim_${randomUUID().replaceAll('-','')}`;
   const root = openDb(url);
-  const db = openDb(url,{ options:`-c search_path=${schema},public`,max:30 });
+  const db = openDb(url,{ options:`-c search_path=${schema},public` });
   const stop = new AbortController();
   let app:Awaited<ReturnType<typeof buildApi>> | undefined;
   let workers:Promise<void>[] = [];
@@ -227,4 +257,9 @@ if (values.local) {
     try { if (schemaCreated) await root.query(`DROP SCHEMA ${schema} CASCADE`); }
     finally { await root.end(); }
   }
-} else await scenario(process.env.TOMATO_BASE_URL ?? 'http://127.0.0.1:3000');
+} else {
+  const base = process.env.TOMATO_BASE_URL ?? 'http://127.0.0.1:3000';
+  const transport = await remoteTransport(base);
+  try { await scenario(base,undefined,transport); }
+  finally { transport.close(); }
+}

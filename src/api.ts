@@ -1,18 +1,26 @@
+import { readFile } from 'node:fs/promises';
+import { operations } from './operations.js';
+import { monitoring } from './metrics.js';
+import { predictions } from './delay.js';
 import Fastify from 'fastify';
+import type { FastifyInstance, FastifyServerOptions } from 'fastify';
 import swagger from '@fastify/swagger';
 import swaggerUi from '@fastify/swagger-ui';
 import type { Pool } from 'pg';
-import { actorCredentials, seedActors, type ActorSeed, type Point } from './actors.js';
-import { acceptOffer, listOffers, ping } from './dispatch.js';
-import { auth, bearer, coordinates, idParam, installErrors, int, missing, object, text, uuid } from './http.js';
+import { actorCredentials, seedActors, type ActorSeed } from './actors.js';
+import { acceptOffer, listOffers } from './dispatch.js';
+import { ApiError, auth, bearer, coordinates, idParam, installErrors, int, missing, object, text, uuid } from './http.js';
+import { flagGps, ping, type Ping } from './location.js';
 import { changeStatus, createOrder, orderJson, readOrder, statuses, type CreateOrder, type Status } from './orders.js';
 import { paymentWebhook } from './payments.js';
 import { askSupport, type SupportOpts } from './support.js';
-import { trackingGateway } from './tracking.js';
+import { actorLimit, limitedResponse, rateLimit } from './rate-limit.js';
+import { dispatchPressure, riderRoute } from './routing.js';
+import { trackingGateway, readTracking } from './tracking.js';
 
 export type ApiConfig = {
   jwtSecret: string; paymentSecret: string; evalHooks: boolean; logger?: boolean;
-  trackingInterval?: number; support: SupportOpts;
+  dispatchRadius?: number; trackingInterval?: number; support: SupportOpts;
 };
 const actorSchema = object({ id: uuid, token: text(1,4096) });
 const paymentSchema = object({
@@ -21,9 +29,15 @@ const paymentSchema = object({
 });
 const array = (items: unknown) => ({ type: 'array', items });
 
+export const apiServerOptions = {
+  bodyLimit:65536, ajv:{ customOptions:{ removeAdditional:false, coerceTypes:false } }
+} satisfies FastifyServerOptions;
+
 export async function buildApi(db: Pool, config: ApiConfig) {
-  const app = Fastify({ logger: config.logger ?? false, bodyLimit: 65536,
-    ajv: { customOptions: { removeAdditional: false, coerceTypes: false } } });
+  return registerApi(Fastify({ ...apiServerOptions,logger:config.logger ?? false }),db,config);
+}
+
+export async function registerApi(app: FastifyInstance, db: Pool, config: ApiConfig) {
   installErrors(app);
   await app.register(swagger,{
     openapi: { info: { title: 'Tomato Live', version: '1.0.0' }, components: {
@@ -32,20 +46,55 @@ export async function buildApi(db: Pool, config: ApiConfig) {
   });
   await app.register(swaggerUi,{ routePrefix:'/docs' });
   const { sign,signedIn } = auth(config.jwtSecret);
+  const metrics = monitoring(app,db);
+  const support = { ...config.support,onUsage:metrics.onUsage,onDecision:metrics.onDecision };
+
+  for (const [path,file,type] of [
+    ['/dashboard','index.html','text/html'],
+    ['/dashboard/app.js','app.js','application/javascript'],
+    ['/dashboard/app.css','app.css','text/css']
+  ]) {
+    app.get(path,{ schema:{ hide:true } },async (_request,reply)=>{
+      const bytes = await readFile(new URL(`../../dashboard/${file}`,import.meta.url));
+      return reply.header('Content-Security-Policy', "default-src 'self'; frame-ancestors 'none'; object-src 'none'; base-uri 'none'")
+        .header('X-Content-Type-Options','nosniff').type(type+'; charset=utf-8').send(bytes);
+    });
+  }
+  app.get('/dashboard/',{ schema:{ hide:true } },async (_request,reply)=>reply.redirect('/dashboard'));
+  app.get('/metrics',{
+    preHandler:[signedIn('admin'),actorLimit(60)],schema:{ security:bearer,summary:'Prometheus metrics for operations' }
+  },async (_request,reply)=>reply.header('Cache-Control','no-store').type(metrics.contentType).send(await metrics.scrape()));
+  app.get('/api/admin/operations',{
+    preHandler:[signedIn('admin'),actorLimit(30)],schema:{ security:bearer,summary:'Current operations dashboard data' }
+  },async (_request,reply)=>{
+    reply.header('Cache-Control','no-store');
+    return operations(db,config);
+  });
+  app.get<{ Params:{ id:string } }>('/api/orders/:id/delay',{
+    preHandler:[signedIn(),actorLimit(60)],schema:{ security:bearer,params:idParam,
+      summary:'Delivery risk using recent comparable trips and live tracking' }
+  },async (request,reply)=>{
+    reply.header('Cache-Control','no-store');
+    const order = await readOrder(db,request.params.id,request.user);
+    const [forecast] = await predictions(db,await readTracking(db,[order.id]),config.support);
+    return forecast;
+  });
   const tracking = trackingGateway(db,{ interval:config.trackingInterval ?? 1000,
     speed:config.support.speed,roadFactor:config.support.roadFactor,
     onError:err => app.log.error({ err },'Tracking poll failed') });
   app.addHook('preClose',async () => tracking.close());
 
   app.get('/healthz',{ schema:{ summary:'Database readiness' } }, async () => {
-    await db.query('SELECT 1 FROM schema_migrations WHERE version=1');
+    const result = await db.query('SELECT 1 FROM schema_migrations WHERE version=3');
+    if (!result.rowCount) throw new ApiError(503,'MIGRATION_REQUIRED','Run the latest database migration');
     return { ok:true };
   });
 
   if (config.evalHooks) app.post<{ Body: ActorSeed }>('/api/eval/actors',{
-    schema: {
+    preHandler:rateLimit(60,request => request.ip),
+    schema: { description:'60 fixture requests per minute per source IP.',
       body: object({ riders:int(0,500),restaurants:int(0,500),customers:int(0,500),near:coordinates,rider_capacity:int(1,20) }),
-      response: { 200: object({
+      response: { ...limitedResponse, 200: object({
         riders:array(object({ ...actorSchema.properties,capacity:int(1,20) })),
         restaurants:array(actorSchema), customers:array(actorSchema)
       }) }
@@ -70,20 +119,55 @@ export async function buildApi(db: Pool, config: ApiConfig) {
     preHandler:signedIn(),schema:{ security:bearer,params:idParam,body:object({ status:{ enum:statuses } }) }
   },async request => changeStatus(db,request.params.id,request.user,request.body.status));
 
-  app.post<{ Params:{ id:string }; Body:Point }>('/api/riders/:id/location',{
-    preHandler:signedIn('rider'),schema:{ security:bearer,params:idParam,body:coordinates }
-  },async request => {
-    if (request.params.id.toLowerCase() !== request.user.sub) throw missing();
-    await ping(db,request.user.sub,request.body,new Date());
-    return { ok:true };
-  });
+  app.post<{ Params:{ id:string }; Body:Ping }>('/api/riders/:id/location',{
+    onRequest:[signedIn('rider'),actorLimit(120)],
+    preValidation:async request => {
+      if (request.params.id.toLowerCase() !== request.user.sub) throw missing();
+      const point = request.body;
+      if (!point || !Number.isFinite(point.lat) || !Number.isFinite(point.lng)
+          || Math.abs(point.lat)>90 || Math.abs(point.lng)>180) {
+        await flagGps(db,request.user.sub,'INVALID_COORDINATES');
+      }
+    },
+    schema:{ security:bearer,params:idParam,
+      body:object({ ...coordinates.properties,observed_at:{ type:'string',format:'date-time' } },['lat','lng']),
+      description:'120 updates per minute. Optional observed_at is an ISO timestamp. Stale samples are ignored and suspect movement is flagged.',
+      response:limitedResponse }
+  },async request => ping(db,request.user.sub,request.body,new Date()));
 
   app.get<{ Params:{ id:string } }>('/api/riders/:id/offers',{
-    preHandler:signedIn('rider'),schema:{ security:bearer,params:idParam,
-      response:{ 200:object({ offers:array(object({ offer_id:uuid,order_id:uuid })) }) } }
+    preHandler:[signedIn('rider'),actorLimit(600)],schema:{ security:bearer,params:idParam,
+      description:'600 offer polls per minute per rider.',
+      response:{ ...limitedResponse,200:object({ offers:array(object({ offer_id:uuid,order_id:uuid })) }) } }
   },async request => {
     if (request.params.id.toLowerCase() !== request.user.sub) throw missing();
     return listOffers(db,request.user.sub);
+  });
+
+  app.get<{ Params:{ id:string } }>('/api/riders/:id/route',{
+    preHandler:[signedIn('rider'),actorLimit(120)],schema:{ security:bearer,params:idParam,
+      summary:'Accepted route with shared pickup and ordered dropoffs',
+      description:'120 route requests per minute per rider. Stops are advisory and update as orders change.',
+      response:{ ...limitedResponse,200:object({ batched:{ type:'boolean' },stops:array({ oneOf:[
+        object({ type:{ const:'pickup' },restaurant_id:uuid,order_ids:array(uuid),...coordinates.properties }),
+        object({ type:{ const:'dropoff' },order_id:uuid,...coordinates.properties })
+      ] }) }) } }
+  },async request => {
+    if (request.params.id.toLowerCase() !== request.user.sub) throw missing();
+    return riderRoute(db,request.user.sub);
+  });
+
+  app.get<{ Params:{ id:string } }>('/api/restaurants/:id/dispatch',{
+    preHandler:[signedIn('restaurant'),actorLimit(60)],schema:{ security:bearer,params:idParam,
+      summary:'Current pickup-area demand, supply and batching limits',
+      description:'60 dispatch checks per minute per restaurant.',
+      response:{ ...limitedResponse,200:object({
+        waiting_orders:{ type:'integer' },idle_riders:{ type:'integer' },surge:{ type:'boolean' },
+        radius_m:{ type:'number' },max_detour_m:{ type:'number' },max_detour_ratio:{ type:'number' }
+      }) } }
+  },async request => {
+    if (request.params.id.toLowerCase() !== request.user.sub) throw missing();
+    return dispatchPressure(db,request.user.sub,config.dispatchRadius ?? 5000);
   });
 
   app.post<{ Params:{ id:string; offerId:string } }>('/api/riders/:id/offers/:offerId/accept',{
@@ -98,12 +182,13 @@ export async function buildApi(db: Pool, config: ApiConfig) {
       response:{ 200:{ description:'Server-sent tracking snapshots',content:{ 'text/event-stream':{ schema:{ type:'string' } } } } } }
   },async (request,reply) => {
     const order = await readOrder(db,request.params.id,request.user);
-    await tracking.subscribe(order.id,request.user,reply);
+    return tracking.subscribe(order.id,request.user,reply);
   });
 
   app.post<{ Body:{ order_id:string; question:string } }>('/api/support/ask',{
-    preHandler:signedIn('customer'),schema:{ security:bearer,body:object({ order_id:uuid,question:text(1,500) }) }
-  },async request => askSupport(db,request.user,request.body.order_id,request.body.question,config.support));
+    preHandler:[signedIn('customer'),actorLimit(10)],schema:{ security:bearer,body:object({ order_id:uuid,question:text(1,500) }),
+      description:'10 support requests per minute per customer.',response:limitedResponse }
+  },async request => askSupport(db,request.user,request.body.order_id,request.body.question,support));
 
   await app.register(async webhook => {
     webhook.removeContentTypeParser('application/json');

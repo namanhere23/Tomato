@@ -1,25 +1,33 @@
+import { PassThrough } from 'node:stream';
 import type { FastifyReply } from 'fastify';
-import type { ServerResponse } from 'node:http';
 import type { Pool } from 'pg';
-import type { Actor } from './http.js';
+import { missing, type Actor } from './http.js';
 import type { Status } from './orders.js';
 
 type Transition = { status: Status; occurred_at: string };
-type TrackingRow = {
+export type TrackingRow = {
+  restaurant_id:string; created_at:Date; as_of:Date;
   id: string; status: Status; payment_status: string; ready_at: Date | null; rider_id: string | null;
   received_at: Date | null; stale: boolean; lat: number | null; lng: number | null;
   to_pickup: number | null; to_delivery: number | null; delivery_leg: number;
+  shared_pickup: boolean | null; first_leg: number | null; first_from_rider: number | null; between_drops: number | null;
   attempts: number; pending: boolean; transitions: Transition[];
 };
 
 export async function readTracking(db: Pool, ids: string[]) {
   const { rows } = await db.query<TrackingRow>(
-    `SELECT o.id,o.status,o.payment_status,o.ready_at,a.rider_id,l.received_at,
+    `SELECT o.id,o.restaurant_id,o.created_at,statement_timestamp() AS as_of,o.status,o.payment_status,o.ready_at,a.rider_id,l.received_at,
       (l.received_at IS NULL OR l.received_at <= statement_timestamp()-interval '60 seconds') AS stale,
       ST_Y(l.point::geometry) AS lat,ST_X(l.point::geometry) AS lng,
       ST_Distance(l.point,r.pickup,false) AS to_pickup,
       ST_Distance(l.point,o.delivery,false) AS to_delivery,
       ST_Distance(r.pickup,o.delivery,false) AS delivery_leg,
+      partner.status='READY' AS shared_pickup,
+      CASE WHEN (ST_Distance(r.pickup,partner.delivery,false),partner.id) <
+                (ST_Distance(r.pickup,o.delivery,false),o.id)
+           THEN ST_Distance(r.pickup,partner.delivery,false) END AS first_leg,
+      ST_Distance(l.point,partner.delivery,false) AS first_from_rider,
+      ST_Distance(partner.delivery,o.delivery,false) AS between_drops,
       (SELECT json_agg(json_build_object('status',e.status,'occurred_at',e.occurred_at) ORDER BY e.id)
        FROM order_events e WHERE e.order_id=o.id) AS transitions,
       (SELECT count(*)::integer FROM offers f WHERE f.order_id=o.id) AS attempts,
@@ -28,6 +36,12 @@ export async function readTracking(db: Pool, ids: string[]) {
     FROM orders o JOIN actors r ON r.id=o.restaurant_id
     LEFT JOIN assignments a ON a.order_id=o.id
     LEFT JOIN rider_locations l ON l.rider_id=a.rider_id
+    LEFT JOIN LATERAL (
+      SELECT p.id,p.status,p.delivery FROM offers f JOIN orders p ON p.id=f.order_id
+      WHERE f.rider_id=a.rider_id AND f.state='ACCEPTED' AND f.order_id<>o.id
+        AND p.restaurant_id=o.restaurant_id AND o.status IN ('READY','PICKED_UP')
+      LIMIT 1
+    ) partner ON true
     WHERE o.id=ANY($1::uuid[])`, [ids]
   );
   return rows;
@@ -40,8 +54,13 @@ export function snapshot(row: TrackingRow, citySpeed = 7, roadFactor = 1.25) {
   const fresh = !terminal && rider_id && !stale && received_at;
   let eta_seconds: number | null = status === 'DELIVERED' ? 0 : null;
   if (fresh) {
-    const distance = status === 'PICKED_UP' ? row.to_delivery! : row.to_pickup! + row.delivery_leg;
-    eta_seconds = Math.ceil(distance * roadFactor / citySpeed + (status === 'READY' ? 60 : 0));
+    // Match the rider's pickup-first itinerary. Never include the other address in the event.
+    const pickup = status === 'READY' || row.shared_pickup;
+    const second = row.first_leg != null;
+    const direct = pickup ? row.delivery_leg : row.to_delivery!;
+    const viaFirst = second ? (pickup ? row.first_leg! : row.first_from_rider!) + row.between_drops! : direct;
+    const distance = (pickup ? row.to_pickup! : 0) + viaFirst;
+    eta_seconds = Math.ceil(distance * roadFactor / citySpeed + (pickup ? 60 : 0) + (second ? 45 : 0));
   }
   return {
     order_id: id, status, assignment: terminal ? 'closed' : rider_id ? 'assigned' : row.pending ? 'offer_pending' : 'unassigned',
@@ -51,7 +70,7 @@ export function snapshot(row: TrackingRow, citySpeed = 7, roadFactor = 1.25) {
 }
 
 type Stream = {
-  response: ServerResponse;
+  body: PassThrough;
   actor: Actor;
   last: string;
   lastStatus: Status;
@@ -72,7 +91,7 @@ export function trackingGateway(db: Pool, opts: { interval: number; speed: numbe
       const previous = transitions.findIndex(event => event.status === connection.lastStatus);
       for (const event of transitions.slice(previous+1,-1)) {
         const data = JSON.stringify({ order_id:value.order_id, ...event });
-        connection.response.write(`event: status\ndata: ${data}\n\n`);
+        connection.body.write(`event: status\ndata: ${data}\n\n`);
       }
       connection.lastStatus = value.status;
     }
@@ -82,7 +101,7 @@ export function trackingGateway(db: Pool, opts: { interval: number; speed: numbe
       ...value, as_of: now, eta_at: value.eta_seconds === null ? null : new Date(now.getTime() + value.eta_seconds*1000),
       location_age_seconds: value.location ? Math.max(0, Math.floor((now.getTime()-value.location.received_at.getTime())/1000)) : null
     });
-    connection.response.write(`event: tracking\ndata: ${body}\n\n`);
+    connection.body.write(`event: tracking\ndata: ${body}\n\n`);
     if (value.status === 'CANCELLED' || value.status === 'DELIVERED') connection.remove();
   }
 
@@ -99,11 +118,12 @@ export function trackingGateway(db: Pool, opts: { interval: number; speed: numbe
       for (const row of rows) {
         const value = snapshot(row,opts.speed,opts.roadFactor);
         for (const connection of recipients.get(row.id) ?? []) {
-          if (connection.response.writableEnded || connection.response.destroyed) continue;
-          if (connection.actor.exp*1000 <= now || connection.response.writableLength > 65536) connection.remove();
+          const { body } = connection;
+          if (body.writableEnded || body.destroyed) continue;
+          if (connection.actor.exp*1000 <= now || body.readableLength + body.writableLength > 65536) connection.remove();
           else {
             emit(connection,value,row.transitions);
-            if (sendHeartbeat && !connection.response.writableEnded) connection.response.write(': heartbeat\n\n');
+            if (sendHeartbeat && !body.writableEnded) body.write(': heartbeat\n\n');
           }
         }
       }
@@ -116,24 +136,23 @@ export function trackingGateway(db: Pool, opts: { interval: number; speed: numbe
   return {
     async subscribe(id: string, actor: Actor, reply: FastifyReply) {
       const [row] = await readTracking(db,[id]);
-      if (!row || reply.raw.destroyed) return;
+      if (!row) throw missing();
+      if (reply.raw.destroyed) return;
       const streams = watched.get(id) ?? new Set<Stream>();
       watched.set(id,streams);
-      reply.hijack();
-      const response = reply.raw;
-      response.writeHead(200, {
-        'Content-Type':'text/event-stream; charset=utf-8', 'Cache-Control':'no-cache, no-transform',
-        'X-Accel-Buffering':'no'
-      });
-      const connection: Stream = { response, actor, last: '', lastStatus:row.status, remove() {
+      const body = new PassThrough();
+      const connection: Stream = { body, actor, last:'', lastStatus:row.status, remove() {
         streams.delete(connection);
         if (!streams.size && watched.get(id) === streams) watched.delete(id);
-        if (!response.writableEnded && !response.destroyed) response.end();
+        if (!body.writableEnded && !body.destroyed) body.end();
       } };
       streams.add(connection);
-      response.once('close',connection.remove);
-      response.once('error',connection.remove);
+      body.once('close',connection.remove);
       emit(connection,snapshot(row,opts.speed,opts.roadFactor),row.transitions);
+      return reply.headers({
+        'Content-Type':'text/event-stream; charset=utf-8', 'Cache-Control':'no-cache, no-transform',
+        'X-Accel-Buffering':'no'
+      }).send(body);
     },
     close() {
       clearInterval(timer);

@@ -70,7 +70,8 @@ export function installErrors(app: FastifyInstance) {
   app.setNotFoundHandler(() => { throw missing(); });
   app.setErrorHandler((error, request, reply) => {
     const failure = error as { statusCode?: number; validation?: unknown };
-    const status = failure.statusCode && failure.statusCode < 500 ? failure.statusCode : 500;
+    const status = error instanceof ApiError ? error.statusCode :
+      failure.statusCode && failure.statusCode < 500 ? failure.statusCode : 500;
     const code = error instanceof ApiError ? error.code : failure.validation ? 'VALIDATION_ERROR'
       : status === 500 ? 'INTERNAL_ERROR' : 'INVALID_REQUEST';
     const message = status === 500 ? 'Unexpected server error' : (error as Error).message;

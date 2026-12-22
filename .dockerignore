@@ -1,6 +1,9 @@
 node_modules
 dist
 .env
+.env.*
 .git
+.neon
+.vercel
 .tomato-local
 *.log

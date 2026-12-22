@@ -14,25 +14,31 @@ export class HttpFailure extends Error {
   }
 }
 
-export function client(base:string,secret:string) {
+type FetchResponse = (url:string, init:RequestInit) => Promise<Response>;
+export type ClientTransport = { request?:FetchResponse; track?:FetchResponse };
+
+export function client(base:string,secret:string,transport:ClientTransport = {}) {
   async function send<T>(method:string,path:string,token?:string,body?:unknown,more:Record<string,string> = {}) {
     const headers:Record<string,string> = { ...more };
     if (token) headers.Authorization = `Bearer ${token}`;
     if (body !== undefined) headers['Content-Type']='application/json';
-    const result = await fetch(base+path,{ method,headers,signal:AbortSignal.timeout(12000),
-      body:body === undefined ? undefined : typeof body === 'string' ? body : JSON.stringify(body) });
-    const data = await result.json();
+    const result = await (transport.request ?? fetch)(base+path,{ method,headers,signal:AbortSignal.timeout(12000),
+      body:body === undefined ? undefined : typeof body === 'string' ? body : JSON.stringify(body) })
+      .catch(error => { throw new Error(`${method} ${path} could not get a response`,{ cause:error }); });
+    const data = await result.json().catch(error => {
+      throw new Error(`${method} ${path} returned invalid JSON (HTTP ${result.status})`,{ cause:error });
+    });
     if (!result.ok) throw new HttpFailure(result.status,data,method,path);
     return data as T;
   }
-  const makeBody = (restaurant:string) => ({
-    restaurant_id:restaurant,delivery:{ lat:12.9816,lng:77.6046 },items:[{ sku:'eval-meal',quantity:1 }]
+  const makeBody = (restaurant:string, delivery:Point = { lat:12.9816,lng:77.6046 }) => ({
+    restaurant_id:restaurant,delivery,items:[{ sku:'eval-meal',quantity:1 }]
   });
   return {
     send, makeBody,
     actors: (body:ActorSeed) => send<Actors>('POST','/api/eval/actors',undefined,body),
-    create: (customer:Credentials,restaurant:Credentials,key = randomUUID() as string) =>
-      send<OrderResult>('POST','/api/orders',customer.token,makeBody(restaurant.id),{ 'Idempotency-Key':key }),
+    create: (customer:Credentials,restaurant:Credentials,key = randomUUID() as string,delivery?:Point) =>
+      send<OrderResult>('POST','/api/orders',customer.token,makeBody(restaurant.id,delivery),{ 'Idempotency-Key':key }),
     order: (actor:Credentials,id:string) => send<OrderResult>('GET',`/api/orders/${id}`,actor.token),
     status: (actor:Credentials,id:string,status:string) =>
       send<OrderResult>('POST',`/api/orders/${id}/status`,actor.token,{ status }),
@@ -45,7 +51,7 @@ export function client(base:string,secret:string) {
     accept: (rider:Credentials,offer:Offer) =>
       send<{ order_id:string;rider_id:string;offer_id:string }>('POST',`/api/riders/${rider.id}/offers/${offer.offer_id}/accept`,rider.token),
     async *track(customer:Credentials,id:string,signal:AbortSignal): AsyncGenerator<Tracking> {
-      const response = await fetch(`${base}/api/orders/${id}/track`,{
+      const response = await (transport.track ?? fetch)(`${base}/api/orders/${id}/track`,{
         headers:{ Authorization:`Bearer ${customer.token}` },signal
       });
       if (!response.ok || !response.body) throw new Error(`Tracking failed with status ${response.status}`);
@@ -64,6 +70,8 @@ export function client(base:string,secret:string) {
             if (data) yield JSON.parse(data.slice(6)) as Tracking;
           }
         }
+      } catch (error) {
+        throw new Error(`Tracking stream failed for ${id}`,{ cause:error });
       } finally {
         await reader.cancel().catch(() => undefined);
         reader.releaseLock();

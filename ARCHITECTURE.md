@@ -2,7 +2,7 @@
 
 ## Processes and data flow
 
-One container image provides three commands. Run `migrate` once per rollout, keep the HTTP `api` running for orders, payments, rider pings and tracking, and keep at least one `worker` running for dispatch. The API and all workers share PostgreSQL with PostGIS.
+One container image serves all process roles. Run `migrate` once per rollout, keep the HTTP `api` running for orders, payments, rider pings and tracking, and keep at least one `worker` running for dispatch. The API and all workers share PostgreSQL with PostGIS.
 
 ```mermaid
 flowchart LR
@@ -23,15 +23,31 @@ The READY transition and its queue row commit together. A worker claims due jobs
 
 The worker selects the nearest eligible rider within the configured pickup radius using PostGIS distance, location freshness and available slots. An offer reserves a provisioned slot immediately. The database permits one live offer per order and one live offer per slot. A separate assignment row has the order ID as its primary key. Acceptance confirms the offer and inserts that assignment in the same transaction. Delivery and cancellation release the slot. These constraints apply across every worker and API instance. See the [dispatch implementation](src/dispatch.ts) and [database constraints](migrations/001_initial.sql).
 
+## Choosing and updating a shared route
+
+[Routing](src/routing.ts) materializes nearby online riders and live reservations once per dispatch decision. It counts idle riders and READY jobs without a current pending offer in the same geographic radius and SQL snapshot. The restaurant dispatch summary uses that same policy. When at least two jobs are waiting and demand exceeds idle supply, a shared route may add up to 20% and 500 metres. Otherwise the caps are 10% and 250 metres.
+
+The first order must still be READY at second reservation. For a shared restaurant P and drops A and B, the shorter trip has length `min(PA, PB) + AB`. The detour over the longer solo trip is that length minus `max(PA, PB)`. PostGIS uses spherical distances, so the route is an estimate. Distance to pickup ranks eligible riders first. An existing compatible order wins equal-distance ties, then rider ID. There is no waiting period to fill a batch.
+
+Workers lock the rider's first slot as a common guard even for a second reservation. Under READ COMMITTED the insertion statement rechecks the set of live offers and the companion's state after acquiring the guard. If the set changed, the worker releases the lease and retries. Delivery, cancellation and expiry remove live offers as before. The current route is derived from accepted offers, so no separate route record can drift from the assignments. The route is advisory and riders can still complete either order first.
+
+The rider route and tracking query both order drops by distance from pickup, breaking ties by order ID. The pickup allowance applies until both orders are collected. The second ETA includes travel via the first destination and 45 seconds for that handoff. When the other order closes the next snapshot returns to the direct ETA.
+
 ## What happens after the 30-second deadline
 
 The accept endpoint checks the PostgreSQL clock after acquiring its locks and guards the final update with the deadline. An offer that expires while an accept request waits on a row lock returns `409 OFFER_EXPIRED` without creating an assignment. A retry of an already successful accept returns the recorded assignment.
 
-The worker wakes at the deadline, expires the pending offer and releases its reservation. The next dispatch run skips riders already tried in that round. It keeps retrying READY orders when all riders are unavailable. An accepted rider going offline makes tracking stale while preserving the assignment.
+The worker wakes at the deadline, expires the pending offer and releases its reservation. The next dispatch run skips riders already tried in that round. It keeps retrying READY orders when all riders are unavailable. An accepted rider going offline makes tracking stale and starts the recovery grace period.
+
+## Offline recovery and escalation
+
+Every five seconds each worker checks up to 32 stale active assignments. The sweep locks orders with `SKIP LOCKED` in rider and order ID order, then checks the latest ping under a row lock. Pickup and cancellation take the same order lock. If pickup wins, the job can only escalate to operations. If release wins, the old rider fails the ownership check. The worker records the former acceptance in `rider_incidents`, closes its offer, removes the current assignment and enqueues a replacement atomically. At most one open escalation can reference a given offer. The worker records a heartbeat after a successful sweep. The dashboard reports a degraded worker after 20 seconds without a heartbeat.
 
 ## How location writes scale
 
 A ping upserts one latest-location row keyed by rider ID. It updates a PostGIS point and a server-side receipt timestamp without touching slot or order rows. A GiST index supports radius filtering, and dispatch excludes riders whose last ping is at least 60 seconds old. The documented rider cadence is one ping every five seconds. At 100 moving riders that produces about 20 location writes per second.
+
+An authenticated ping uses a prepared statement to lock the previous fix, upsert the latest point and aggregate anomaly evidence by rider and reason. Device timestamps are optional. A sample at least 60 seconds old, over 30 seconds ahead, or older than the last accepted device sample is ignored. Only server receipt time determines freshness. During a gap of at most 60 seconds a jump over 5 km or movement beyond 100 m plus 85 m/s times the elapsed seconds triggers review. These thresholds tolerate GPS noise and avoid automatic penalties. Invalid coordinate attempts are counted separately. No GPS trail is retained.
 
 SSE sends an immediate snapshot and checks subscribed orders with one batched query per API instance per second. Each status change writes an event in the order transaction. The query reads each order's short, indexed event history alongside its current snapshot. When transitions occur between polls, the gateway emits them in commit order before the latest snapshot. Reconnecting starts with the current state. The stream sends heartbeats and closes after the terminal snapshot.
 
@@ -42,6 +58,12 @@ ETA uses geographic distance, a configurable road factor and a city speed estima
 The webhook verifies the timestamp and an HMAC signature over the exact raw body. The order lock and unique provider event ID and order ID make payment processing atomic and replay-safe. A valid event must match the order total. Duplicate events receive `409 PAYMENT_REPLAY`.
 
 The support endpoint checks customer ownership before contacting the model. The server binds the authorized order ID to a zero-argument `get_order_facts` tool. It sends the status, dispatch evidence, delay classification and ETA back under the model's call ID. The model selects a progress update, delay explanation or both. The API reloads the order after the model responds, renders the selected template from fresh facts and records the classification in `support_checks`. Invalid arguments, a provider failure or unrecognized output trigger local template selection.
+
+## Delay estimator
+
+For each restaurant the forecast reads up to 100 completed trips from the last 30 days. It selects the 15 closest by pickup-to-drop distance and estimates the median preparation, dispatch and delivery durations separately. Below five samples it uses 12 minutes for preparation, one minute for dispatch and estimated travel plus a one-minute pickup allowance. Live route ETA replaces the remaining estimate after assignment. The 30-minute default target is configurable. No numeric forecast is returned for closed orders or stale riders.
+
+High risk indicates a stale rider, an elapsed target, projected delay of at least five minutes, or at least two minutes waiting for assignment. Medium risk includes the final 15% of the target, slower preparation, repeated offers and dispatch waits of at least one minute. This transparent risk classification has no calibrated probability. The forecast is recomputed on demand, including during the dashboard refresh.
 
 ## Run the evaluator
 

@@ -1,0 +1,74 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Tomato Live · Operations</title>
+<link rel="stylesheet" href="/dashboard/app.css">
+<script defer src="/dashboard/app.js"></script>
+</head>
+<body>
+<header><div class="wrap bar">
+  <div class="brand"><svg viewBox="0 0 42 42" aria-hidden="true"><path fill="#ef4936" d="M21 10C5 5-3 22 7 34c7 8 21 8 28 0C45 21 36 5 21 10Z"/><path fill="#163936" d="M21 11Q26 3 20 1l-1 7-9-2 7 6-4 4 9-3 8 3-4-5 7-6Z"/><path fill="none" stroke="white" stroke-width="3" stroke-linecap="round" d="M10 25l6-5 6 6 10-8"/></svg>Tomato<span>Live</span></div>
+  <nav hidden><a href="#overview">Overview</a><a href="#risk">Delivery risk</a><a href="#incidents">Incidents</a></nav>
+  <div id="session" hidden><span id="state" class="pill">Connecting</span><button id="logout">Sign out</button></div>
+</div></header>
+<main class="wrap">
+  <section id="login">
+    <div class="intro">
+      <span class="overline">Dispatch operations</span>
+      <h1>Keep every<br>delivery in sight.</h1>
+      <p>Track the fleet, spot delays and review rider alerts from one place.</p>
+      <svg class="art" viewBox="0 0 510 200" aria-hidden="true">
+       <defs><pattern id="grid" width="26" height="26" patternUnits="userSpaceOnUse"><circle cx="3" cy="3" r="1" fill="#53918b"/></pattern></defs>
+       <rect width="510" height="200" fill="url(#grid)"/>
+       <g fill="none" stroke="#305153" stroke-width="16" stroke-linejoin="round"><path d="M-10 41h103l48 47h175l132 124M120 212V-10M48 210l145-145h78l90-94M-5 175h289L455 0M405 195V75h110"/><path d="M273 210V-50M457 220V-10M0 117h542"/></g>
+       <path d="M45 166h75V88h109l55 55 122-122" stroke="#79dfbb" stroke-width="5" stroke-linejoin="round" fill="none"/>
+       <g stroke="white" stroke-width="4"><circle cx="45" cy="166" r="9" fill="#eb5943"/><circle cx="229" cy="88" r="9" fill="#eb5943"/><circle cx="406" cy="21" r="9" fill="#eb5943"/></g>
+       <circle cx="326" cy="101" r="26" fill="#79dfbb" fill-opacity=".2"/><circle cx="326" cy="101" r="15" fill="#79dfbb"/><path d="M320 98l13-4-4 14-3-7Z" fill="#143334"/>
+      </svg>
+    </div>
+    <form>
+      <div class="overline">Restricted access</div>
+      <h2>Operations sign in</h2>
+      <p>Use the admin token generated in your API service shell.</p>
+      <label for="token">Admin token</label>
+      <input type="password" id="token" autocomplete="off" required placeholder="Paste your admin JWT">
+      <button class="primary">Open dashboard <span>→</span></button>
+      <p id="error" role="alert"></p>
+      <small>The token stays in this tab’s memory. Refreshing the page signs you out.</small>
+    </form>
+  </section>
+  <section id="overview" hidden>
+    <div class="heading"><div><div class="overline">City operations</div><h1>Dispatch overview</h1></div>
+      <div class="actions"><span id="time"></span><button id="refresh">↻ &nbsp;Refresh</button></div></div>
+    <p role="status" id="warning" hidden></p>
+    <div id="cards"></div>
+    <div class="split">
+      <section class="panel fleet">
+        <div class="title"><h2>Fleet map</h2><span id="count"></span></div>
+        <div class="plot">
+          <canvas id="map" aria-label="Geographic positions of online riders and busy pickups"></canvas>
+          <div class="tools"><button id="plus" aria-label="Zoom in">+</button><button id="minus" aria-label="Zoom out">−</button><button id="fit">Fit</button></div>
+          <output id="point">Select a marker for details</output>
+        </div>
+        <div class="legend"><span>Available</span><span>Reserved</span><span>Batched</span><span>Surge area</span></div>
+      </section>
+      <section class="panel"><div class="title"><h2>Dispatch health</h2><span class="pill" id="worker"></span></div>
+        <div id="health"></div>
+        <div class="title sub"><h3>Pickup areas</h3><span id="surges"></span></div><div id="areas"></div>
+      </section>
+    </div>
+    <section id="risk" class="panel">
+      <div class="title"><h2>Delivery risk</h2><select aria-label="Risk filter" id="filter"><option value="">All levels</option><option>High</option><option>Medium</option><option>Low</option></select></div>
+      <div class="scroll"><table><thead><tr><th>Order</th><th>Stage</th><th>Risk</th><th>Age</th><th>Est. delay</th><th>Reason</th><th>Next action</th></tr></thead><tbody id="orders"></tbody></table></div>
+      <footer id="risknote"></footer>
+    </section>
+    <section id="incidents" class="panel">
+      <div class="title"><h2>Rider incidents</h2><select aria-label="Incident filter" id="category"><option value="">All incidents</option><option value="open">Needs contact</option><option value="gps">GPS flags</option><option value="history">Recovery log</option></select></div>
+      <div class="scroll"><table><thead><tr><th>Rider</th><th>Event</th><th>Order</th><th>Details</th><th>Last seen</th><th>Action</th></tr></thead><tbody id="alerts"></tbody></table></div>
+      <footer>Latest 50 recovery events and 30 GPS flags from the past 24 hours. Open alerts take priority. GPS counts are cumulative.</footer>
+    </section>
+  </section>
+</main>
+</body></html>

@@ -1,9 +1,12 @@
 import type { Pool } from 'pg';
 import type { Actor } from './http.js';
+import { predictions } from './delay.js';
 import { readOrder } from './orders.js';
 import { readTracking, snapshot } from './tracking.js';
 
 export type SupportOpts = {
+  targetMinutes?:number;
+  onUsage?:(tokens:number)=>void; onDecision?:(usedModel:boolean)=>void;
   apiKey?: string; model: string; speed: number; roadFactor: number; request?: typeof fetch;
 };
 
@@ -36,11 +39,13 @@ async function getOrderFacts(db: Pool, orderId: string, options: SupportOpts) {
   const [row] = await readTracking(db,[orderId]);
   const value = snapshot(row,options.speed,options.roadFactor);
   const reason = delayReason(row);
+  const [forecast] = await predictions(db,[row],options);
   const facts = {
+    delay_risk:forecast.delay_risk, estimated_delay_minutes:forecast.estimated_delay_minutes,
     status:row.status, attempts:row.attempts, pending:row.pending, stale:value.stale,
     ready_at:row.ready_at, assignment:value.assignment, eta_seconds:value.eta_seconds, delay_reason:reason
   };
-  return { value, reason, facts };
+  return { value, reason, facts, forecast };
 }
 
 const orderTool = {
@@ -69,7 +74,9 @@ async function modelIntent(question: string, options: SupportOpts, lookup: () =>
       body:JSON.stringify({ model:options.model,store:false,reasoning:{ effort:'minimal' }, ...body })
     });
     if (!response.ok) throw new Error('Support provider request failed');
-    const data = await response.json() as { output:ModelItem[] };
+    const data = await response.json() as { output:ModelItem[]; usage?:{ total_tokens?:number } };
+    const tokens = data.usage?.total_tokens;
+    if (typeof tokens==='number' && Number.isSafeInteger(tokens) && tokens>=0) options.onUsage?.(tokens);
     return data.output;
   };
 
@@ -104,10 +111,12 @@ async function modelIntent(question: string, options: SupportOpts, lookup: () =>
 export async function askSupport(db: Pool, actor: Actor, orderId: string, question: string, options: SupportOpts) {
   const order = await readOrder(db,orderId,actor);
   const lookup = () => getOrderFacts(db,order.id,options);
-  const intent:Intent = await modelIntent(question,options,lookup)
+  const selected = await modelIntent(question,options,lookup);
+  options.onDecision?.(selected!==undefined);
+  const intent:Intent = selected
     ?? (/\b(late|delay|delayed|long)\b/i.test(question) ? 'late' : 'where');
   // The order may advance while the model is choosing a template.
-  const { value,reason,facts } = await lookup();
+  const { value,reason,facts,forecast } = await lookup();
   const labels = { PLACED:'placed', ACCEPTED:'accepted by the restaurant', READY:'ready for pickup',
     PICKED_UP:'picked up', DELIVERED:'delivered', CANCELLED:'cancelled' };
   const sentences = [`Your order is ${labels[value.status]}.`];
@@ -119,7 +128,10 @@ export async function askSupport(db: Pool, actor: Actor, orderId: string, questi
   if (value.eta_seconds && value.eta_seconds > 0) {
     sentences.push(`Estimated arrival is in ${Math.ceil(value.eta_seconds/60)} min.`);
   }
+  if (intent!=='where' && forecast.estimated_delay_minutes && forecast.estimated_delay_minutes>0) {
+    sentences.push(`The current estimate is about ${forecast.estimated_delay_minutes} min beyond the ${forecast.target_minutes}-minute target.`);
+  }
   await db.query('INSERT INTO support_checks(order_id,reason,facts) VALUES ($1,$2,$3)',
     [order.id,reason,JSON.stringify(facts)]);
-  return { answer:sentences.join(' '), delay_reason:reason, ...value };
+  return { answer:sentences.join(' '), delay_reason:reason, forecast, ...value };
 }

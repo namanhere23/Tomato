@@ -16,6 +16,7 @@ COPY package.json pnpm-lock.yaml .npmrc ./
 RUN pnpm install --prod --frozen-lockfile
 COPY --from=build /app/dist ./dist
 COPY migrations ./migrations
+COPY dashboard ./dashboard
 USER node
 EXPOSE 3000
 ENTRYPOINT ["node","dist/src/main.js"]

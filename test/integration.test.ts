@@ -6,6 +6,7 @@ import { buildApi } from '../src/api.js';
 import { openDb,migrate } from '../src/db.js';
 import { claimJobs,processJob,runWorker } from '../src/dispatch.js';
 import { signWebhook } from '../src/payments.js';
+import { recoverOffline } from '../src/recovery.js';
 import { auth } from '../src/http.js';
 import { client,HttpFailure,type Credentials,type OrderResult,type Offer } from '../scripts/client.js';
 
@@ -43,8 +44,8 @@ const actors = (riders:number,capacity = 1) =>
   http.actors({ riders,restaurants:1,customers:2,near,rider_capacity:capacity });
 const rejects = (code:string,status = 409) => (error:unknown) =>
   error instanceof HttpFailure && error.status === status && error.data.error?.code === code;
-async function ready(customer:Credentials, restaurant:Credentials) {
-  const order = await http.create(customer,restaurant);
+async function ready(customer:Credentials, restaurant:Credentials, delivery?:typeof near) {
+  const order = await http.create(customer,restaurant,undefined,delivery);
   await http.payment(order);
   await http.status(restaurant,order.id,'ACCEPTED');
   await http.status(restaurant,order.id,'READY');
@@ -85,10 +86,15 @@ test('exact evaluator fixtures, OpenAPI, and disabled evaluation endpoint',async
     '/api/orders/{id}/track':['get'],
     '/api/riders/{id}/location':['post'],
     '/api/riders/{id}/offers':['get'],
+    '/api/riders/{id}/route':['get'],
+    '/api/restaurants/{id}/dispatch':['get'],
     '/api/riders/{id}/offers/{offerId}/accept':['post'],
     '/api/payments/webhook':['post'],
     '/api/eval/actors':['post'],
-    '/api/support/ask':['post']
+    '/api/support/ask':['post'],
+    '/api/orders/{id}/delay':['get'],
+    '/api/admin/operations':['get'],
+    '/metrics':['get']
   };
   for (const [path,methods] of Object.entries(requiredRoutes)) {
     for (const method of methods) assert.ok(paths[path]?.[method],`OpenAPI is missing ${method.toUpperCase()} ${path}`);
@@ -408,5 +414,312 @@ test('support falls back on skipped tools, invalid arguments, invented statuses 
       assert.equal(result.json().delay_reason,'PAYMENT_PENDING');
       assert.doesNotMatch(result.json().answer,/delivered/i);
     }
+  } finally { await configured.close(); }
+});
+
+type Route = { batched:boolean; stops:{ type:string; order_id?:string; order_ids?:string[]; lat:number; lng:number }[] };
+const route = (rider:Credentials) => http.send<Route>('GET',`/api/riders/${rider.id}/route`,rider.token);
+const pressure = (restaurant:Credentials) =>
+  http.send<{ surge:boolean; waiting_orders:number; idle_riders:number; max_detour_m:number }>(
+    'GET',`/api/restaurants/${restaurant.id}/dispatch`,restaurant.token
+  );
+async function dispatchNext(id:string) {
+  const [job] = await claimJobs(db,1);
+  assert.equal(job?.order_id,id);
+  await processJob(db,job,5000);
+}
+async function trackingNow(customer:Credentials,id:string) {
+  const stream = http.track(customer,id,AbortSignal.timeout(5000));
+  try {
+    const { value } = await stream.next();
+    assert.ok(value);
+    return value;
+  } finally { await stream.return(undefined); }
+}
+
+test('shared pickup, shortest drop order, private ETA and releasing a completed stop',async () => {
+  const pickup = { lat:10,lng:70 };
+  const { riders:[rider,other],customers:[a,b],restaurants:[restaurant] } =
+    await http.actors({ riders:2,customers:2,restaurants:1,rider_capacity:2,near:pickup });
+  await http.ping(other,{ ...pickup,lat:10.02 });
+  const far = await ready(a,restaurant,{ ...pickup,lat:10.02 });
+  const close = await ready(b,restaurant,{ ...pickup,lat:10.01 });
+  await dispatchNext(far.id);
+  await dispatchNext(close.id);
+  const offers = (await http.offers(rider)).offers;
+  assert.equal(offers.length,2);
+  assert.deepEqual(await route(rider),{ batched:false,stops:[] });
+  await Promise.all(offers.map(offer=>http.accept(rider,offer)));
+  const plan = await route(rider);
+  assert.equal(plan.batched,true);
+  assert.deepEqual(plan.stops.map(s=>s.type),['pickup','dropoff','dropoff']);
+  assert.deepEqual(plan.stops[0].order_ids,[close.id,far.id]);
+  assert.deepEqual(plan.stops.slice(1).map(s=>s.order_id),[close.id,far.id]);
+  await assert.rejects(route({ ...rider,token:other.token }),rejects('NOT_FOUND',404));
+  await assert.rejects(route({ ...rider,token:a.token }),rejects('FORBIDDEN',403));
+  const before = await trackingNow(a,far.id);
+  assert.ok(!JSON.stringify(before).includes(close.id));
+  await http.status(rider,far.id,'PICKED_UP');
+  assert.equal((await trackingNow(a,far.id)).eta_seconds,before.eta_seconds);
+  await http.status(rider,close.id,'PICKED_UP');
+  const enRoute = await trackingNow(a,far.id);
+  assert.equal(before.eta_seconds! - enRoute.eta_seconds!,60);
+  assert.equal((await route(rider)).stops.length,2);
+  await http.status(rider,close.id,'DELIVERED');
+  const solo = await trackingNow(a,far.id);
+  assert.ok(enRoute.eta_seconds! - solo.eta_seconds! >= 44);
+  assert.equal((await route(rider)).batched,false);
+  await http.status(rider,far.id,'DELIVERED');
+  assert.deepEqual((await route(rider)).stops,[]);
+});
+
+test('only local surge admits a 15% detour and cancelling the companion restores a solo route',async () => {
+  const center = { lat:5,lng:70 };
+  const { riders:[rider],customers:[customer],restaurants:[restaurant,other] } =
+    await http.actors({ riders:1,customers:1,restaurants:2,rider_capacity:2,near:center });
+  const first = await ready(customer,restaurant,{ ...center,lat:5.009 });
+  await dispatchNext(first.id);
+  await http.accept(rider,await findOffer(rider,first.id));
+  const second = await ready(customer,restaurant,{ lat:5.009,lng:70.0015 });
+  await assert.rejects(pressure({ ...restaurant,token:other.token }),rejects('NOT_FOUND',404));
+  const normal = await pressure(restaurant);
+  assert.equal(normal.surge,false);
+  assert.equal(normal.idle_riders,0);
+  assert.equal(normal.max_detour_m,250);
+  await dispatchNext(second.id);
+  assert.deepEqual((await http.offers(rider)).offers,[]);
+  const waiting = await ready(customer,other,center);
+  const surge = await pressure(restaurant);
+  assert.equal(surge.waiting_orders,2);
+  assert.equal(surge.surge,true);
+  assert.equal(surge.max_detour_m,500);
+  await db.query("UPDATE dispatch_jobs SET run_at=clock_timestamp()-interval '1 minute' WHERE order_id=$1",[second.id]);
+  await dispatchNext(second.id);
+  assert.equal((await pressure(restaurant)).surge,false);
+  await http.accept(rider,await findOffer(rider,second.id));
+  assert.equal((await route(rider)).batched,true);
+  await http.status(restaurant,second.id,'CANCELLED');
+  assert.equal((await route(rider)).batched,false);
+  await dispatchNext(waiting.id);
+  assert.equal((await http.offers(rider)).offers.length,0,'different restaurant must not join the route');
+  await http.status(other,waiting.id,'CANCELLED');
+  await http.status(restaurant,first.id,'CANCELLED');
+});
+
+test('competing workers cannot pair opposite directions or reserve three orders on a route',async () => {
+  const center = { lat:6,lng:70 };
+  const { riders:[rider],customers:[customer],restaurants:[restaurant] } =
+    await http.actors({ riders:1,customers:1,restaurants:1,rider_capacity:3,near:center });
+  const north = await ready(customer,restaurant,{ ...center,lat:6.01 });
+  const south = await ready(customer,restaurant,{ ...center,lat:5.99 });
+  await Promise.all((await claimJobs(db,2)).map(job => processJob(db,job,5000)));
+  const [first] = (await http.offers(rider)).offers;
+  assert.ok(first);
+  const compatible = { ...center,lat:first.order_id===north.id ? 6.02 : 5.98 };
+  const more = await Promise.all([ready(customer,restaurant,compatible),ready(customer,restaurant,compatible)]);
+  await db.query('UPDATE dispatch_jobs SET run_at=clock_timestamp()');
+  await Promise.all((await claimJobs(db,4)).map(job=>processJob(db,job,5000)));
+  const offers = (await http.offers(rider)).offers;
+  assert.equal(offers.length,2);
+  assert.equal(offers.filter(o=>more.some(item=>item.id===o.order_id)).length,1);
+  await Promise.all([north,south,...more].map(o=>http.status(restaurant,o.id,'CANCELLED')));
+});
+
+test('support quota stops concurrent calls before model work and isolates customers',async () => {
+  const { customers:[one,two],restaurants:[restaurant] } = await actors(0);
+  const orders = await Promise.all([one,two].map(c=>http.create(c,restaurant)));
+  let calls = 0;
+  const configured = await buildApi(db,{ ...cfg,support:{ ...cfg.support,apiKey:'fixture',request:async () => {
+    calls++;
+    return Response.json({ output:[] });
+  } } });
+  const ask = (actor:Credentials,id:string) => configured.inject({ method:'POST',url:'/api/support/ask',
+    headers:{ authorization:`Bearer ${actor.token}` },payload:{ order_id:id,question:'Where is my order?' } });
+  try {
+    const results = await Promise.all(Array.from({ length:11 },()=>ask(one,orders[0].id)));
+    assert.equal(results.filter(r=>r.statusCode===200).length,10);
+    assert.equal(calls,10);
+    const denied = results.find(r=>r.statusCode===429)!;
+    assert.equal(denied.json().error.code,'RATE_LIMITED');
+    assert.ok(denied.json().error.request_id);
+    assert.equal(denied.headers['x-ratelimit-remaining'],'0');
+    assert.ok(Number(denied.headers['retry-after'])>0);
+    assert.equal((await ask(two,orders[1].id)).statusCode,200);
+    assert.equal(calls,11);
+  } finally { await configured.close(); }
+});
+
+test('surge counts only nearby fresh idle riders and never adds a pickup after departure',async () => {
+  const center = { lat:7,lng:70 };
+  const { riders:[active,stale,far],customers:[customer],restaurants:[restaurant] } =
+    await http.actors({ riders:3,customers:1,restaurants:1,rider_capacity:2,near:center });
+  await http.ping(far,{ ...center,lat:7.1 });
+  await db.query("UPDATE rider_locations SET received_at=clock_timestamp()-interval '61 seconds' WHERE rider_id=$1",[stale.id]);
+  const first = await ready(customer,restaurant,{ ...center,lat:7.01 });
+  const second = await ready(customer,restaurant,{ ...center,lat:7.02 });
+  const initial = await pressure(restaurant);
+  assert.equal(initial.idle_riders,1);
+  assert.equal(initial.surge,true);
+  await dispatchNext(first.id);
+  await http.accept(active,await findOffer(active,first.id));
+  await http.status(active,first.id,'PICKED_UP');
+  const third = await ready(customer,restaurant,{ ...center,lat:7.03 });
+  assert.equal((await pressure(restaurant)).surge,true);
+  await dispatchNext(second.id);
+  assert.equal((await http.offers(active)).offers.length,0);
+  await http.ping(stale,{ ...center,lat:7.002 });
+  await http.ping(far,{ ...center,lat:7.003 });
+  const recovered = await pressure(restaurant);
+  assert.equal(recovered.idle_riders,2);
+  assert.equal(recovered.surge,false);
+  await db.query("UPDATE dispatch_jobs SET run_at=clock_timestamp()-interval '1 minute' WHERE order_id=$1",[third.id]);
+  await dispatchNext(third.id);
+  assert.equal((await findOffer(stale,third.id)).order_id,third.id);
+  await http.status(active,first.id,'DELIVERED');
+  await http.status(restaurant,second.id,'CANCELLED');
+  await http.status(restaurant,third.id,'CANCELLED');
+});
+
+async function adminActor() {
+  const id = randomUUID();
+  await db.query("INSERT INTO actors(id,role) VALUES ($1,'admin')",[id]);
+  return { id,token:await auth(cfg.jwtSecret).sign({sub:id,role:'admin'}) };
+}
+async function offline(rider:Credentials,seconds=95) {
+  await db.query("UPDATE rider_locations SET received_at=clock_timestamp()-$2*interval '1 second' WHERE rider_id=$1",
+    [rider.id,seconds]);
+}
+
+test('recovery respects grace, revokes the previous rider and offers once after competing sweeps',async () => {
+  const point={ lat:14,lng:75 };
+  const { riders:[one,two],customers:[customer],restaurants:[shop] }=await http.actors({
+    riders:2,customers:1,restaurants:1,rider_capacity:1,near:point });
+  await http.ping(two,{ ...point,lat:14.001 });
+  const order=await ready(customer,shop);
+  await dispatchNext(order.id);
+  const old=await findOffer(one,order.id);
+  await http.accept(one,old);
+  await offline(one,65);
+  await recoverOffline(db,30);
+  assert.equal((await http.order(customer,order.id)).rider_id,one.id);
+  await offline(one);
+  await Promise.all([recoverOffline(db),recoverOffline(db)]);
+  assert.equal((await http.order(customer,order.id)).rider_id,null);
+  assert.equal((await db.query("SELECT * FROM rider_incidents WHERE order_id=$1 AND kind='REQUEUED'",[order.id])).rowCount,1);
+  assert.equal((await http.offers(one)).offers.length,0);
+  await assert.rejects(http.accept(one,old),rejects('OFFER_UNAVAILABLE'));
+  await http.ping(one,point);
+  await http.ping(two,{ ...point,lat:14.001 });
+  await dispatchNext(order.id);
+  await http.accept(two,await findOffer(two,order.id));
+  await assert.rejects(http.status(one,order.id,'PICKED_UP'),rejects('NOT_FOUND',404));
+  await assert.rejects(http.order(one,order.id),rejects('NOT_FOUND',404));
+  assert.equal((await http.order(customer,order.id)).rider_id,two.id);
+  await http.status(two,order.id,'PICKED_UP');
+  await http.status(two,order.id,'DELIVERED');
+});
+
+test('in-transit connectivity loss escalates once, suppresses ETA and closes on a fresh ping',async () => {
+  const point={ lat:15,lng:75 };
+  const { riders:[rider],customers:[customer,other],restaurants:[shop] }=await http.actors({
+    riders:1,customers:2,restaurants:1,rider_capacity:1,near:point });
+  const order=await ready(customer,shop);
+  await dispatchNext(order.id);
+  await http.accept(rider,await findOffer(rider,order.id));
+  await http.status(rider,order.id,'PICKED_UP');
+  await offline(rider);
+  await recoverOffline(db);
+  await recoverOffline(db);
+  const url=`/api/orders/${order.id}/delay`;
+  const forecast=await http.send<any>('GET',url,customer.token);
+  assert.equal(forecast.delay_risk,'HIGH');
+  assert.equal(forecast.estimated_delay_minutes,null);
+  assert.equal(forecast.recommended_action,'CONTACT_RIDER');
+  await assert.rejects(http.send('GET',url,other.token),rejects('NOT_FOUND',404));
+  assert.equal((await http.order(customer,order.id)).rider_id,rider.id);
+  assert.equal((await db.query('SELECT * FROM dispatch_jobs WHERE order_id=$1',[order.id])).rowCount,0);
+  const admin=await adminActor();
+  const view=await http.send<any>('GET','/api/admin/operations',admin.token);
+  assert.equal(view.incidents.filter((i:any)=>i.order_id===order.id && !i.resolved_at).length,1);
+  assert.equal(view.stats.worker_up,1);
+  await http.ping(rider,point);
+  await recoverOffline(db);
+  assert.equal((await db.query('SELECT * FROM rider_incidents WHERE order_id=$1 AND resolved_at IS NULL',[order.id])).rowCount,0);
+  await http.status(rider,order.id,'DELIVERED');
+  assert.equal((await http.send<any>('GET',url,customer.token)).delay_risk,'NONE');
+});
+
+test('location anomalies flag impossible movement, reject malformed coordinates and ignore stale samples',async () => {
+  const center={lat:16,lng:75};
+  const { riders:[rider] }=await http.actors({ riders:1,restaurants:0,customers:0,rider_capacity:1,near:center });
+  const post=(lat:number,observed_at?:string)=>http.send<any>('POST',`/api/riders/${rider.id}/location`,
+    rider.token,{ ...center,lat,observed_at });
+  await offline(rider);
+  assert.equal((await post(12,new Date(Date.now()-90000).toISOString())).stored,false);
+  assert.equal((await post(12,new Date(Date.now()+90000).toISOString())).flag,'CLOCK_SKEW');
+  assert.equal((await db.query("SELECT received_at<now()-interval '60 seconds' AS stale FROM rider_locations WHERE rider_id=$1",[rider.id])).rows[0].stale,true);
+  assert.deepEqual(await post(16),{ok:true});
+  await wait(5);
+  assert.equal((await post(17)).flag,'POSITION_JUMP');
+  await wait(5);
+  assert.equal((await post(17.02)).flag,'EXCESS_SPEED');
+  assert.equal((await post(19,new Date(Date.now()-10000).toISOString())).flag,'STALE_PING');
+  for(let i=0;i<2;i++) await assert.rejects(post(100),rejects('VALIDATION_ERROR',400));
+  const { rows }=await db.query('SELECT kind,occurrences::int FROM gps_flags WHERE rider_id=$1',[rider.id]);
+  assert.equal(rows.length,5);
+  assert.equal(rows.find(r=>r.kind==='INVALID_COORDINATES').occurrences,2);
+  const result=await db.query('SELECT ST_Y(point::geometry) AS lat FROM rider_locations WHERE rider_id=$1',[rider.id]);
+  assert.equal(result.rows[0].lat,17.02);
+});
+
+test('delay forecasts learn comparable trips and isolate different restaurant histories',async () => {
+  const center={lat:17,lng:75};
+  const { riders:[rider],customers:[customer],restaurants:[shop,other] }=await http.actors({
+    riders:1,customers:1,restaurants:2,rider_capacity:1,near:center });
+  for(let i=0;i<5;i++) {
+    const trip=await ready(customer,shop,center);
+    await dispatchNext(trip.id);
+    await http.accept(rider,await findOffer(rider,trip.id));
+    await http.status(rider,trip.id,'PICKED_UP');
+    await http.status(rider,trip.id,'DELIVERED');
+    await db.query("UPDATE orders SET created_at=ready_at-interval '40 minutes' WHERE id=$1",[trip.id]);
+  }
+  for (const restaurant of [shop,other]) {
+    const order=await http.create(customer,restaurant,undefined,center);
+    const forecast=await http.send<any>('GET',`/api/orders/${order.id}/delay`,customer.token);
+    assert.equal(forecast.baseline,restaurant===shop?'NEAREST_TRIPS':'DEFAULT');
+    assert.equal(forecast.delay_risk,restaurant===shop?'HIGH':'LOW');
+    assert.equal(forecast.history_samples,restaurant===shop?5:0);
+    await http.status(customer,order.id,'CANCELLED');
+  }
+});
+
+test('dashboard and metrics require admin for data, expose bounded labels and count actual provider tokens',async () => {
+  const admin=await adminActor();
+  const { customers:[customer],restaurants:[shop] }=await actors(0);
+  const order=await http.create(customer,shop);
+  const configured=await buildApi(db,{ ...cfg,support:{ ...cfg.support,apiKey:'fixture',
+    request:async()=>Response.json({output:[],usage:{total_tokens:42}}) } });
+  try {
+    for(const url of ['/metrics','/api/admin/operations']) {
+      assert.equal((await configured.inject(url)).statusCode,401);
+      assert.equal((await configured.inject({url,headers:{authorization:'Bearer '+customer.token}})).statusCode,403);
+    }
+    for(const url of ['/dashboard','/dashboard/app.js','/dashboard/app.css']) {
+      const asset=await configured.inject(url);
+      assert.equal(asset.statusCode,200);
+      assert.ok(asset.headers['content-security-policy']);
+      assert.ok(!asset.body.includes(cfg.jwtSecret));
+    }
+    const answer=await configured.inject({ method:'POST',url:'/api/support/ask',
+      headers:{authorization:'Bearer '+customer.token},payload:{order_id:order.id,question:'Why is it late?'} });
+    assert.equal(answer.json().forecast.status,'PLACED');
+    const metrics=await configured.inject({url:'/metrics',headers:{authorization:'Bearer '+admin.token}});
+    assert.equal(metrics.statusCode,200);
+    assert.match(metrics.body,/tomato_ai_tokens_total 42/);
+    assert.match(metrics.body,/tomato_support_answers_total\{source="fallback"\} 1/);
+    assert.match(metrics.body,/tomato_http_request_duration_seconds_count/);
+    assert.match(metrics.body,/tomato_assignment_p95_seconds/);
+    assert.ok(!metrics.body.includes(order.id) && !metrics.body.includes(admin.token));
   } finally { await configured.close(); }
 });

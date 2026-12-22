@@ -4,20 +4,10 @@ import type { Pool } from 'pg';
 import { transaction } from './db.js';
 import { conflict, missing } from './http.js';
 import { lockOrder } from './orders.js';
-import type { Point } from './actors.js';
+import { chooseRider } from './routing.js';
+import { recoverOffline } from './recovery.js';
 
 type Job = { order_id: string; lease_token: string; tried_riders: string[]; misses: number };
-type Slot = { rider_id: string; slot: number };
-
-export async function ping(db: Pool, rider: string, point: Point, receivedAt: Date) {
-  await db.query(
-    `INSERT INTO rider_locations(rider_id,point,received_at)
-     VALUES ($1,ST_SetSRID(ST_MakePoint($2,$3),4326)::geography,$4)
-     ON CONFLICT(rider_id) DO UPDATE SET point=excluded.point, received_at=excluded.received_at
-     WHERE excluded.received_at >= rider_locations.received_at`,
-    [rider,point.lng,point.lat,receivedAt]
-  );
-}
 
 export async function listOffers(db: Pool, rider: string) {
   const result = await db.query(
@@ -105,25 +95,23 @@ export async function processJob(db: Pool, claim: Job, radius: number) {
       return;
     }
 
-    const { rows: [candidate] } = await client.query<Slot>(
-      `SELECT s.rider_id,s.slot FROM rider_locations l JOIN rider_slots s ON s.rider_id=l.rider_id
-       WHERE l.received_at > statement_timestamp()-interval '60 seconds'
-         AND ST_DWithin(l.point,(SELECT pickup FROM actors WHERE id=$1),$2,false)
-         AND NOT (s.rider_id=ANY($3::uuid[]))
-         AND NOT EXISTS (SELECT 1 FROM offers f WHERE f.rider_id=s.rider_id AND f.slot=s.slot
-                         AND f.state IN ('PENDING','ACCEPTED'))
-       ORDER BY l.point <-> (SELECT pickup FROM actors WHERE id=$1), s.rider_id,s.slot
-       LIMIT 1 FOR UPDATE OF s SKIP LOCKED`, [order.restaurant_id,radius,job.tried_riders]
-    );
+    const candidate = await chooseRider(client,order.id,order.restaurant_id,radius,job.tried_riders);
     if (candidate) {
+      // READ COMMITTED takes a fresh snapshot after acquiring the rider guard.
+      // A concurrent reservation, cancellation or expiry invalidates the old pairing.
       const inserted = await client.query<{ expires_at: Date }>(
         `INSERT INTO offers(id,order_id,rider_id,slot,state,created_at,expires_at)
          SELECT $1,$2,$3,$4,'PENDING',t.now,t.now+interval '30 seconds'
          FROM rider_locations l CROSS JOIN (SELECT clock_timestamp() AS now) t
          WHERE l.rider_id=$3 AND l.received_at > t.now-interval '60 seconds'
          AND ST_DWithin(l.point,(SELECT pickup FROM actors WHERE id=$5),$6,false)
+         AND ARRAY(SELECT f.id FROM offers f WHERE f.rider_id=$3 AND f.state IN ('PENDING','ACCEPTED'))
+             = array_remove(ARRAY[$7::uuid],NULL)
+         AND ($7::uuid IS NULL OR EXISTS (
+           SELECT 1 FROM offers f JOIN orders o ON o.id=f.order_id
+           WHERE f.id=$7 AND o.status='READY' AND (f.state='ACCEPTED' OR f.expires_at>t.now)))
          ON CONFLICT DO NOTHING RETURNING expires_at`,
-        [randomUUID(),order.id,candidate.rider_id,candidate.slot,order.restaurant_id,radius]
+        [randomUUID(),order.id,candidate.rider_id,candidate.slot,order.restaurant_id,radius,candidate.companion]
       );
       if (inserted.rowCount) {
         await client.query(
@@ -143,12 +131,18 @@ export async function processJob(db: Pool, claim: Job, radius: number) {
   });
 }
 
-export async function runWorker(db: Pool, opts: { radius: number; signal: AbortSignal; interval?: number }) {
+export async function runWorker(db: Pool, opts: { radius: number; signal: AbortSignal; interval?: number; graceSeconds?:number }) {
   const pause = async () => {
     try { await wait(opts.interval ?? 250, undefined, { signal: opts.signal }); }
     catch (error) { if (!opts.signal.aborted) throw error; }
   };
+  let nextSweep = 0;
   while (!opts.signal.aborted) {
+    if (performance.now() >= nextSweep) {
+      try { await recoverOffline(db,opts.graceSeconds); }
+      catch (error) { console.error('Offline rider sweep failed',error); }
+      nextSweep = performance.now()+5000;
+    }
     try {
       const jobs = await claimJobs(db,8);
       if (!jobs.length) { await pause(); continue; }

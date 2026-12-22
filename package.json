@@ -4,14 +4,16 @@
   "private": true,
   "type": "module",
   "packageManager": "pnpm@10.14.0",
-  "engines": {"node": ">=22"},
+  "engines": {
+    "node": ">=22"
+  },
   "scripts": {
     "build": "tsc",
     "start": "node --env-file-if-exists=.env dist/src/main.js api",
     "worker": "node --env-file-if-exists=.env dist/src/main.js worker",
     "migrate": "node --env-file-if-exists=.env dist/src/main.js migrate",
     "actors": "node --env-file-if-exists=.env dist/src/main.js actors",
-    "test": "pnpm run build && node --env-file-if-exists=.env --test dist/test/integration.test.js",
+    "test": "pnpm run build && node --env-file-if-exists=.env --test dist/test/*.test.js",
     "simulate": "node --env-file-if-exists=.env dist/scripts/simulate.js"
   },
   "dependencies": {
@@ -19,6 +21,7 @@
     "@fastify/swagger-ui": "6.1.5",
     "@neon/config": "^1.18.2",
     "@neon/env": "^2.1.31",
+    "@prometheus-io/client": "0.16.1",
     "fastify": "5.12.8",
     "jose": "6.3.0",
     "pg": "8.23.1"
