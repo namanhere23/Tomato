@@ -3,7 +3,7 @@ import pg from 'pg';
 import type { Pool, PoolClient } from 'pg';
 
 export function openDb(url: string, options: pg.PoolConfig = {}): Pool {
-  return new pg.Pool({ connectionString: url, max: 20, connectionTimeoutMillis: 5000, ...options });
+  return new pg.Pool({ connectionString: url, max: 8, connectionTimeoutMillis: 5000, ...options });
 }
 
 export async function transaction<T>(db: Pool, operation: (client: PoolClient) => Promise<T>): Promise<T> {
@@ -26,7 +26,7 @@ export async function migrate(db: Pool) {
     await client.query('SELECT pg_advisory_xact_lock(834771329)');
     await client.query('CREATE EXTENSION IF NOT EXISTS postgis WITH SCHEMA public');
     await client.query('CREATE TABLE IF NOT EXISTS schema_migrations (version integer PRIMARY KEY)');
-    const migrations = ['001_initial.sql', '002_order_event_history.sql'];
+    const migrations = ['001_initial.sql', '002_order_event_history.sql', '003_operations.sql'];
     for (const [index,file] of migrations.entries()) {
       const version = index + 1;
       const applied = await client.query('SELECT 1 FROM schema_migrations WHERE version=$1', [version]);
