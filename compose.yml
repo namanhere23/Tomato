@@ -1,0 +1,45 @@
+services:
+  db:
+    image: postgis/postgis:17-3.5
+    environment:
+      POSTGRES_DB: tomato
+      POSTGRES_USER: tomato
+      POSTGRES_PASSWORD: tomato
+    ports:
+      - "127.0.0.1:5432:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U tomato -d tomato"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+    volumes:
+      - tomato_data:/var/lib/postgresql/data
+  migrate:
+    build: .
+    command: ["migrate"]
+    environment:
+      DATABASE_URL: postgresql://tomato:tomato@db:5432/tomato
+    depends_on:
+      db:
+        condition: service_healthy
+  api:
+    build: .
+    command: ["api"]
+    env_file: .env
+    environment:
+      DATABASE_URL: postgresql://tomato:tomato@db:5432/tomato
+    ports:
+      - "127.0.0.1:3000:3000"
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+  worker:
+    build: .
+    command: ["worker"]
+    environment:
+      DATABASE_URL: postgresql://tomato:tomato@db:5432/tomato
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+volumes:
+  tomato_data:

@@ -1,0 +1,35 @@
+{
+  "name": "tomato-live",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "packageManager": "pnpm@10.14.0",
+  "engines": {"node": ">=22"},
+  "scripts": {
+    "build": "tsc",
+    "start": "node --env-file-if-exists=.env dist/src/main.js api",
+    "worker": "node --env-file-if-exists=.env dist/src/main.js worker",
+    "migrate": "node --env-file-if-exists=.env dist/src/main.js migrate",
+    "actors": "node --env-file-if-exists=.env dist/src/main.js actors",
+    "test": "pnpm run build && node --env-file-if-exists=.env --test dist/test/integration.test.js",
+    "simulate": "node --env-file-if-exists=.env dist/scripts/simulate.js"
+  },
+  "dependencies": {
+    "@fastify/swagger": "9.9.5",
+    "@fastify/swagger-ui": "6.1.5",
+    "fastify": "5.12.8",
+    "jose": "6.3.0",
+    "pg": "8.23.1"
+  },
+  "devDependencies": {
+    "@types/node": "26.6.11",
+    "@types/pg": "8.23.1",
+    "typescript": "6.0.3"
+  },
+  "pnpm": {
+    "overrides": {
+      "@fastify/static>glob": "14.0.7",
+      "glob>minimatch": "11.0.10"
+    }
+  }
+}
