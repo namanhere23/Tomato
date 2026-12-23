@@ -56,7 +56,18 @@ export async function remoteTransport(base: string): Promise<ClientTransport & {
     return fallback;
   }
 
-  // Keep long-lived tracking streams out of the API's concurrent-stream limit.
+  // Reuse the resolved endpoint for this run, preserving the original TLS server name.
+  const address = socket.remoteAddress!;
+  return multiplex(connect(origin,{ createConnection:() => socket }),() => connect(origin,{
+    createConnection:() => tlsConnect({
+      host:address,port:Number(origin.port || 443),servername:isIP(host) ? undefined : host,
+      ALPNProtocols:['h2']
+    })
+  }));
+}
+
+// Isolate long-lived SSE and high-frequency rider traffic from order lifecycle writes.
+export function multiplex(initial:ClientHttp2Session, open:()=>ClientHttp2Session) {
   const sessions = new Set<ClientHttp2Session>();
   function register(session:ClientHttp2Session) {
     sessions.add(session);
@@ -66,12 +77,19 @@ export async function remoteTransport(base: string): Promise<ClientTransport & {
   }
   function channel(current?:ClientHttp2Session) {
     return (url:string,init:RequestInit) => {
-      if (!current || current.closed || current.destroyed) current = register(connect(origin));
+      if (!current || current.closed || current.destroyed) current = register(open());
       return streamRequest(current,url,init);
     };
   }
+  const lifecycle = channel(register(initial));
+  const polls = channel();
+  const locations = channel();
   return {
-    request:channel(register(connect(origin,{ createConnection:() => socket }))),
+    request(url:string,init:RequestInit) {
+      if (url.endsWith('/offers')) return polls(url,init);
+      if (url.endsWith('/location')) return locations(url,init);
+      return lifecycle(url,init);
+    },
     track:channel(),
     close() { for (const session of sessions) session.destroy(); }
   };

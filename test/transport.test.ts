@@ -2,7 +2,37 @@ import assert from 'node:assert/strict';
 import { once } from 'node:events';
 import { connect, createServer } from 'node:http2';
 import { test } from 'node:test';
-import { streamRequest } from '../scripts/transport.js';
+import { multiplex, streamRequest } from '../scripts/transport.js';
+
+test('polls, locations and tracking each reuse a connection separate from status writes', { timeout:5000 }, async () => {
+  const server = createServer();
+  server.on('request',(request,response) => {
+    response.end(String(request.socket.remotePort));
+  });
+  server.listen(0,'127.0.0.1');
+  await once(server,'listening');
+  const address = server.address();
+  assert.ok(address && typeof address !== 'string');
+  const base = `http://127.0.0.1:${address.port}`;
+  const open = () => connect(base);
+  const transport = multiplex(open(),open);
+  try {
+    const ports = async () => Promise.all([
+      transport.request(base+'/api/riders/1/offers',{}),
+      transport.request(base+'/api/riders/1/location',{method:'POST'}),
+      transport.track(base+'/api/orders/1/track',{}),
+      transport.request(base+'/api/orders/1/status',{method:'POST'}),
+      transport.request(base+'/api/riders/1/offers/2/accept',{method:'POST'})
+    ].map(async result => (await result).text()));
+    const first = await ports();
+    assert.equal(new Set(first.slice(0,4)).size,4);
+    assert.equal(first[3],first[4]);
+    assert.deepEqual(await ports(),first);
+  } finally {
+    transport.close();
+    server.close();
+  }
+});
 
 test('HTTP/2 sends concurrent POSTs while the tracking stream stays open', { timeout:5000 }, async () => {
   const server = createServer();

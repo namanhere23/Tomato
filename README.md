@@ -139,7 +139,11 @@ For a deployed evaluation environment, run `pnpm build` and then use the followi
 TOMATO_BASE_URL=https://your-api.example PAYMENT_WEBHOOK_SECRET=whsec_aiopen_r2_test pnpm simulate --orders 300 --riders 100 --seconds 120
 ```
 
-On HTTPS hosts supporting HTTP/2, the simulator sends concurrent writes and uses a separate connection for tracking streams. It prints progress every 15 seconds. A failed run can leave READY orders seeking riders. To isolate a rerun, set `--lat` and `--lng` to a pickup point outside the previous dispatch radius. This changes only the simulated coordinates. The remote run checks each accepted assignment and tracking stream through the API. Use the local run for the additional database checks.
+The 120-second scenario spreads 300 orders over the first 100 seconds. Payment and the initial PLACED tracking snapshot run concurrently. Both must succeed before restaurant acceptance. Each rider sends a location every five seconds. While orders await assignment, 100 riders stagger offer checks at 1.25-second intervals per rider, including request time. Larger fleets slow the cadence to target at most 80 polls per second in aggregate. After pickup, riders check for an outstanding second offer and pause empty polls until delivery. HTTPS hosts supporting HTTP/2 use separate connections for order updates, offer polls, location writes and tracking. Local runs use separate API and worker database pools as in the two-service deployment.
+
+Each delivery waits 11 seconds after pickup confirmation. Only successful delivery responses received by the deadline count. The simulator prints progress every 15 seconds and reports the last pickup and delivery times relative to the scenario start. Client-side READY timings start when the restaurant sends the request and include network time. The additional local database audit measures from the stored READY timestamp. Tracking checks may finish after the delivery deadline.
+
+A failed run can leave READY orders seeking riders or picked-up orders awaiting delivery. To isolate a rerun, set `--lat` and `--lng` to a pickup point outside the previous dispatch radius. This changes only the simulated coordinates.
 
 ## Deploy to Vercel
 

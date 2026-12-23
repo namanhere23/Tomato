@@ -26,7 +26,14 @@ assert.ok(Number.isFinite(near.lat) && Math.abs(near.lat) <= 89.98 &&
   Number.isFinite(near.lng) && Math.abs(near.lng) <= 179.98,'Invalid simulator pickup coordinates');
 const deliveryPoint = { lat:near.lat+0.01,lng:near.lng+0.01 };
 const locationInterval = 5000;
-const offerInterval = 2500;
+// Stagger the fleet at up to 80 polls/second. A rider handles at most one poll at a time.
+const offerInterval = Math.max(1250,Math.ceil(riders*1000/80));
+const travelMs = 11000;
+
+function p95(samples:number[]) {
+  if (!samples.length) return null;
+  return Number([...samples].sort((a,b)=>a-b)[Math.ceil(samples.length*.95)-1].toFixed(1));
+}
 
 async function scenario(base:string, db?:Pool, transport?:ClientTransport) {
   const api = client(base,secret,transport);
@@ -38,13 +45,24 @@ async function scenario(base:string, db?:Pool, transport?:ClientTransport) {
   const spread = (seconds-20)*1000/Math.max(1,count-1);
   const stop = new AbortController();
   const assignments = new Map<string,string>();
-  const scenarioOrders = new Set<string>();
   const readyOrders:OrderResult[] = [];
   const streams:Promise<void>[] = [];
   const tracking = new Map<string,{ movement:boolean; etaChanged:boolean; terminal:boolean }>();
   const deliveries = new Map<string, Promise<void>>();
   const etaLag:number[] = [];
   const pingMs:number[] = [];
+  const readyStarted = new Map<string,number>();
+  const createToReadyMs:number[] = [];
+  const readyToAcceptMs:number[] = [];
+  const readyToPickupMs:number[] = [];
+  const deliveryMs:number[] = [];
+  let lastPickup = 0;
+  let lastDelivery = 0;
+  const timings = () => ({
+    p95_create_to_ready_ms:p95(createToReadyMs),p95_ready_to_accept_ms:p95(readyToAcceptMs),
+    p95_ready_to_pickup_ms:p95(readyToPickupMs),p95_delivery_request_ms:p95(deliveryMs),
+    picked_up:readyToPickupMs.length,last_pickup_s:lastPickup,last_delivery_s:lastDelivery
+  });
   let completed = 0;
   let expiredOffers = 0;
 
@@ -108,14 +126,23 @@ async function scenario(base:string, db?:Pool, transport?:ClientTransport) {
   })).catch(recordFailure);
 
   const fulfillment = actors.riders.map(async (rider,index) => {
+    const inTransit = new Set<Promise<void>>();
     await pause(offerInterval*index/actors.riders.length);
     while (!stop.signal.aborted) {
-      if (assignments.size === readyOrders.length) {
+      // The worker can offer an order before the restaurant receives its READY response.
+      if (assignments.size === readyStarted.size) {
         await pause(offerInterval);
         continue;
       }
+      const pollStarted = performance.now();
       const { offers } = await api.offers(rider);
-      const ownOffers = offers.filter(offer => scenarioOrders.has(offer.order_id));
+      const ownOffers = offers.filter(offer => readyStarted.has(offer.order_id));
+      // Check for a second offer reserved before pickup. Once none remains, this
+      // rider can't take a new pickup until delivery. GPS continues independently.
+      if (!ownOffers.length && inTransit.size) {
+        await Promise.race(inTransit);
+        continue;
+      }
       await Promise.all(ownOffers.map(async offer => {
         const result = await api.accept(rider,offer).catch(error => {
           if (error instanceof HttpFailure && error.status === 409 && error.data.error?.code === 'OFFER_EXPIRED') {
@@ -129,28 +156,44 @@ async function scenario(base:string, db?:Pool, transport?:ClientTransport) {
         assert.equal(result.rider_id,rider.id);
         assert.ok(!assignments.has(offer.order_id),`Duplicate assignment for ${offer.order_id}`);
         assignments.set(offer.order_id,rider.id);
+        const readyAt = readyStarted.get(offer.order_id)!;
+        readyToAcceptMs.push(performance.now()-readyAt);
         await api.status(rider,offer.order_id,'PICKED_UP');
-        // Keep polling for the second slot while this delivery is in transit.
-        const delivery = pause(11000).then(async () => {
+        const pickedUp = performance.now();
+        readyToPickupMs.push(pickedUp-readyAt);
+        lastPickup = Number(((pickedUp-clock)/1000).toFixed(3));
+        const delivery = pause(travelMs).then(async () => {
           if (stop.signal.aborted) return;
+          const started = performance.now();
           await api.status(rider,offer.order_id,'DELIVERED');
+          const delivered = performance.now();
+          deliveryMs.push(delivered-started);
+          lastDelivery = Number(((delivered-clock)/1000).toFixed(3));
+          if (delivered > deadline) return;
           completed++;
-        }).catch(error => stop.abort(error)).finally(() => deliveries.delete(offer.order_id));
+        }).catch(error => stop.abort(error)).finally(() => {
+          deliveries.delete(offer.order_id);
+          inTransit.delete(delivery);
+        });
+        inTransit.add(delivery);
         deliveries.set(offer.order_id,delivery);
       }));
-      await pause(offerInterval);
+      // Poll on a fixed cadence, including the network round trip. Never overlap a rider's polls.
+      await pause(Math.max(0,offerInterval-(performance.now()-pollStarted)));
     }
   });
   const consumers = Promise.all(fulfillment).catch(recordFailure);
   const producer = Promise.all(Array.from({ length:count },async (_,index) => {
     await pause(spread*index);
     if (stop.signal.aborted) return;
+    const started = performance.now();
     const order = await api.create(customer,restaurant,undefined,deliveryPoint);
-    scenarioOrders.add(order.id);
-    await subscribe(order);
-    await api.payment(order);
+    // Payment changes payment_status only. Keep PLACED until both operations complete.
+    await Promise.all([subscribe(order),api.payment(order)]);
     await api.status(restaurant,order.id,'ACCEPTED');
+    readyStarted.set(order.id,performance.now());
     await api.status(restaurant,order.id,'READY');
+    createToReadyMs.push(performance.now()-started);
     readyOrders.push(order);
   })).catch(recordFailure);
   // Observe all independently started tasks immediately so a failure stops the run.
@@ -214,14 +257,14 @@ async function scenario(base:string, db?:Pool, transport?:ClientTransport) {
       audit = { ...totals,...capacity };
     }
 
-    const p95 = (samples:number[]) => Number(samples.sort((a,b)=>a-b)[Math.ceil(samples.length*.95)-1]?.toFixed(1));
     console.log(JSON.stringify({
       orders:count,riders,seconds:Number(((performance.now()-clock)/1000).toFixed(2)),
-      completed,expired_offers:expiredOffers,tracking_samples:tracking.size,pings:pingMs.length,p95_ping_ms:p95(pingMs),
+      completed,assigned:assignments.size,...timings(),expired_offers:expiredOffers,tracking_samples:tracking.size,pings:pingMs.length,p95_ping_ms:p95(pingMs),
       p95_movement_sse_ms:p95(etaLag),database_audit:db ? audit : 'unavailable in remote mode'
     },null,2));
   } catch (error) {
     progress();
+    console.error(timings());
     throw error;
   } finally {
     clearInterval(timer);
@@ -235,7 +278,10 @@ if (values.local) {
   assert.ok(url,'Set TEST_DATABASE_URL or DATABASE_URL for a PostgreSQL/PostGIS instance');
   const schema = `tomato_sim_${randomUUID().replaceAll('-','')}`;
   const root = openDb(url);
-  const db = openDb(url,{ options:`-c search_path=${schema},public` });
+  const options = { options:`-c search_path=${schema},public` };
+  const db = openDb(url,options);
+  // Mirror the deployed API and worker pools. HTTP bursts must not starve queue claims.
+  const workerDb = openDb(url,options);
   const stop = new AbortController();
   let app:Awaited<ReturnType<typeof buildApi>> | undefined;
   let workers:Promise<void>[] = [];
@@ -247,13 +293,13 @@ if (values.local) {
     app = await buildApi(db,{ jwtSecret:'local-simulator-only-32-character-secret',
       paymentSecret:secret,evalHooks:true,support:{ model:'unused',speed:7,roadFactor:1.25 } });
     const base = await app.listen({ port:0,host:'127.0.0.1' });
-    workers = [1,2].map(() => runWorker(db,{ radius:5000,signal:stop.signal }));
+    workers = [1,2].map(() => runWorker(workerDb,{ radius:5000,signal:stop.signal }));
     await scenario(base,db);
   } finally {
     stop.abort();
     await Promise.all(workers);
     await app?.close();
-    await db.end();
+    await Promise.all([db.end(),workerDb.end()]);
     try { if (schemaCreated) await root.query(`DROP SCHEMA ${schema} CASCADE`); }
     finally { await root.end(); }
   }
