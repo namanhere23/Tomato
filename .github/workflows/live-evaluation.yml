@@ -1,0 +1,37 @@
+name: Tomato Live deployment test
+on: workflow_dispatch
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tomato-live-deployment-test
+  cancel-in-progress: false
+
+jobs:
+  simulate:
+    if: github.repository == 'namanhere23/Tomato' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    env:
+      TOMATO_BASE_URL: https://p01--tomato-live--pmc89h795z7b.code.run
+      PAYMENT_WEBHOOK_SECRET: whsec_aiopen_r2_test
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: corepack enable
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm build
+      - name: Check deployment readiness
+        run: curl --fail --silent --show-error --max-time 15 "$TOMATO_BASE_URL/healthz"
+      - name: Three consecutive trials with separate pickup areas
+        shell: bash
+        run: |
+          # Keep prior trials' riders and earlier Bengaluru fixtures out of range.
+          for latitude in 14.15 14.35 14.55; do
+            node dist/scripts/simulate.js --orders 300 --riders 100 --seconds 120 --lat "$latitude" --lng 77.37
+          done

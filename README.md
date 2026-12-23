@@ -153,6 +153,8 @@ Each delivery waits 11 seconds after pickup confirmation. Only successful delive
 
 A failed run can leave READY orders seeking riders or picked-up orders awaiting delivery. To isolate a rerun, set `--lat` and `--lng` to a pickup point outside the previous dispatch radius. This changes only the simulated coordinates.
 
+The **Tomato Live deployment test** in GitHub Actions is manual. Run it on `main` after Northflank has finished deploying. It sends three consecutive 300-order trials to the evaluation API, stops on failure and records run IDs in the logs. It creates real test records, so avoid overlapping it with another evaluation or restarting the API during the run. Leave at least 60 seconds between workflow runs for earlier riders to go offline. This check observes assignments and SSE over HTTP. Use the local simulator for a direct SQL audit.
+
 ## Deploy on Northflank
 
 Build the root Dockerfile from the same Git commit for both services in one project. The entrypoint already runs `node dist/src/main.js`. Use a private PostgreSQL 17 addon with PostGIS in the same region. Enable PostGIS once with a database administrator if necessary. Use the same private application connection URI for both services and the migration job.
