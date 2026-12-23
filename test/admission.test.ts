@@ -1,10 +1,61 @@
 import assert from 'node:assert/strict';
+import { request } from 'node:http';
+import { once } from 'node:events';
 import { test } from 'node:test';
 import Fastify from 'fastify';
 import type { Pool } from 'pg';
 import { databaseAdmission } from '../src/admission.js';
 import { offerInbox } from '../src/dispatch.js';
 import { installErrors } from '../src/http.js';
+
+test('a slow upload cannot reserve the last database slot',async()=>{
+  const app=Fastify();
+  installErrors(app);
+  databaseAdmission(app,1,1,250);
+  let seen!:()=>void;
+  const started=new Promise<void>(resolve=>{seen=resolve;});
+  app.post('/api/upload',{onRequest:async()=>seen()},async()=>({ok:true}));
+  app.get('/api/probe',async()=>({ok:true}));
+  const base=await app.listen({port:0,host:'127.0.0.1'});
+  const upload=request(base+'/api/upload',{method:'POST',headers:{'content-type':'application/json'}});
+  upload.on('error',()=>{});
+  try {
+    upload.write('{');
+    await started;
+    assert.equal((await app.inject('/api/probe')).statusCode,200);
+  } finally {
+    upload.destroy();
+    await app.close();
+  }
+});
+
+test('disconnecting before a response releases the slot even if no send hook runs',async()=>{
+  const app=Fastify();
+  installErrors(app);
+  databaseAdmission(app,1,1,250);
+  let seen!:()=>void;
+  const started=new Promise<void>(resolve=>{seen=resolve;});
+  app.get('/api/stream',async(_request,reply)=>{
+    reply.hijack();
+    reply.raw.write('open');
+    seen();
+  });
+  app.get('/api/probe',async()=>({ok:true}));
+  const base=await app.listen({port:0,host:'127.0.0.1'});
+  const stream=request(base+'/api/stream');
+  stream.on('error',()=>{});
+  try {
+    stream.end();
+    await started;
+    const closed=once(stream,'close').catch(()=>{});
+    stream.destroy();
+    await closed;
+    assert.equal((await app.inject('/api/probe')).statusCode,200);
+  } finally {
+    stream.destroy();
+    await app.close();
+  }
+});
 
 test('one batch serves multiple riders without leaking or caching offers',async()=>{
   let calls=0;

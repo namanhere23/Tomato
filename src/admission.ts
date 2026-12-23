@@ -10,30 +10,41 @@ export function databaseAdmission(app:FastifyInstance, capacity:number, maxWaiti
     if (!active.delete(request)) return;
     queue.values().next().value?.();
   }
-  app.addHook('onRequest',async request => {
+  // Wait for the request body before taking a slot. A slow or interrupted
+  // upload has no database work to do and may never reach onSend.
+  app.addHook('preValidation',async (request,reply) => {
     const route = request.routeOptions.url;
     // The offer inbox already serializes reads in batches. AI may spend 20s
     // waiting for an external provider without holding a database connection.
     if (!route?.startsWith('/api/') || route==='/api/riders/:id/offers' || route==='/api/support/ask') return;
-    if (active.size<capacity) {
+    if (reply.raw.destroyed) throw busy();
+    const admit = () => {
       active.add(request);
-      return;
-    }
+      // A disconnected peer can bypass both onSend and onResponse.
+      reply.raw.once('close',() => release(request));
+    };
+    if (active.size<capacity) return admit();
     if (queue.size>=maxWaiting) throw busy();
     await new Promise<void>((resolve,reject) => {
-      const enter = () => {
+      const clear = () => {
         clearTimeout(timer);
         queue.delete(enter);
-        active.add(request);
+        reply.raw.off('close',cancel);
+      };
+      const enter = () => {
+        clear();
+        admit();
         resolve();
       };
-      const timer = setTimeout(() => {
-        queue.delete(enter);
+      const cancel = () => {
+        clear();
         reject(busy());
-      },waitMs);
+      };
+      const timer = setTimeout(cancel,waitMs);
+      reply.raw.once('close',cancel);
       queue.add(enter);
     });
-    if (request.raw.destroyed && !request.raw.complete) {
+    if (reply.raw.destroyed) {
       release(request);
       throw busy();
     }
