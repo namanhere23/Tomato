@@ -10,11 +10,13 @@ import { recoverOffline } from './recovery.js';
 type Job = { order_id: string; lease_token: string; tried_riders: string[]; misses: number };
 
 export async function listOffers(db: Pool, rider: string) {
-  const result = await db.query(
-    `SELECT id AS offer_id,order_id FROM offers
+  const result = await db.query({
+    name:'tomato-rider-offers-v1',
+    text:`SELECT id AS offer_id,order_id FROM offers
      WHERE rider_id=$1 AND state='PENDING' AND expires_at > clock_timestamp()
-     ORDER BY expires_at,id`, [rider]
-  );
+     ORDER BY expires_at,id`,
+    values:[rider]
+  });
   return { offers: result.rows };
 }
 
@@ -57,16 +59,42 @@ export async function acceptOffer(db: Pool, rider: string, offerId: string) {
   });
 }
 
-export async function claimJobs(db: Pool, batch: number) {
-  const { rows } = await db.query<Job>(
-    `WITH due AS (
-       SELECT order_id FROM dispatch_jobs
-       WHERE run_at <= statement_timestamp() AND (lease_until IS NULL OR lease_until <= statement_timestamp())
-       ORDER BY run_at,order_id LIMIT $1 FOR UPDATE SKIP LOCKED
+export async function claimJobs(db: Pool, batch: number, radius = 5000) {
+  // New jobs and pending offer deadlines always have misses=0. For retries, probe
+  // supply once per pickup instead of leasing and rewriting every stranded order.
+  // This is only a prefilter. processJob still checks the route and locks the slot.
+  const { rows } = await db.query<Job>({
+    name:'tomato-claim-with-supply-v1',
+    text:`WITH retry_origins AS MATERIALIZED (
+       SELECT DISTINCT o.restaurant_id
+       FROM dispatch_jobs j JOIN orders o ON o.id=j.order_id
+       WHERE j.misses>0 AND j.run_at<=statement_timestamp()
+         AND (j.lease_until IS NULL OR j.lease_until<=statement_timestamp())
+     ), serviceable AS MATERIALIZED (
+       SELECT r.id FROM retry_origins w JOIN actors r ON r.id=w.restaurant_id
+       WHERE EXISTS (
+         SELECT 1 FROM rider_locations l
+         LEFT JOIN offers f ON f.rider_id=l.rider_id AND f.state IN ('PENDING','ACCEPTED')
+         WHERE l.received_at>statement_timestamp()-interval '60 seconds'
+           AND ST_DWithin(l.point,r.pickup,$2,false)
+           AND (f.id IS NULL OR (
+             EXISTS (SELECT 1 FROM orders p WHERE p.id=f.order_id
+                     AND p.restaurant_id=r.id AND p.status='READY')
+             AND EXISTS (SELECT 1 FROM rider_slots s WHERE s.rider_id=l.rider_id AND s.slot=2)
+             AND NOT EXISTS (SELECT 1 FROM offers other WHERE other.rider_id=l.rider_id
+                             AND other.state IN ('PENDING','ACCEPTED') AND other.id<>f.id)
+           ))
+       )
+     ), due AS (
+       SELECT j.order_id FROM dispatch_jobs j JOIN orders o ON o.id=j.order_id
+       WHERE j.run_at <= statement_timestamp() AND (j.lease_until IS NULL OR j.lease_until <= statement_timestamp())
+         AND (j.misses=0 OR o.restaurant_id IN (SELECT id FROM serviceable))
+       ORDER BY j.run_at,j.order_id LIMIT $1 FOR UPDATE OF j SKIP LOCKED
      )
      UPDATE dispatch_jobs j SET lease_token=gen_random_uuid(),lease_until=clock_timestamp()+interval '10 seconds'
-     FROM due WHERE j.order_id=due.order_id RETURNING j.*`, [batch]
-  );
+     FROM due WHERE j.order_id=due.order_id RETURNING j.*`,
+    values:[batch,radius]
+  });
   return rows;
 }
 
@@ -144,7 +172,7 @@ export async function runWorker(db: Pool, opts: { radius: number; signal: AbortS
       nextSweep = performance.now()+5000;
     }
     try {
-      const jobs = await claimJobs(db,8);
+      const jobs = await claimJobs(db,8,opts.radius);
       if (!jobs.length) { await pause(); continue; }
       await Promise.all(jobs.map(async job => {
         try { await processJob(db,job,opts.radius); }

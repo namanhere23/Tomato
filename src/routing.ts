@@ -35,8 +35,9 @@ type Candidate = { rider_id:string; slot:number; companion:string | null };
 export async function chooseRider(client: PoolClient, orderId:string, restaurant:string, radius:number, tried:string[]) {
   // Read supply and candidate locations once in the same statement snapshot.
   // Slot 1 serializes all reservations for this rider without blocking GPS writes.
-  const { rows:[candidate] } = await client.query<Candidate>(
-    `${areaPolicy}, target AS MATERIALIZED (
+  const { rows:[candidate] } = await client.query<Candidate>({
+    name:'tomato-rider-selection-v1',
+    text:`${areaPolicy}, target AS MATERIALIZED (
        SELECT o.delivery,r.pickup,ST_Distance(r.pickup,o.delivery,false) AS direct
        FROM orders o CROSS JOIN origin r WHERE o.id=$4
      )
@@ -59,8 +60,8 @@ export async function chooseRider(client: PoolClient, orderId:string, restaurant
        ))
      ORDER BY n.meters,n.companion IS NULL,n.rider_id
      LIMIT 1 FOR UPDATE OF guard SKIP LOCKED`,
-    [restaurant,radius,tried,orderId]
-  );
+    values:[restaurant,radius,tried,orderId]
+  });
   return candidate;
 }
 

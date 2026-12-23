@@ -184,6 +184,37 @@ test('late acceptance before the worker runs, offline rider, next nearest and le
   await db.query('DELETE FROM rider_locations WHERE rider_id=ANY($1::uuid[])',[[first.id,second.id,offline.id]]);
 });
 
+test('retries sleep without local supply, wake on a ping and never block expiry',async () => {
+  const center={lat:35,lng:74};
+  const { riders:[rider],customers:[customer],restaurants:[shop] }=await http.actors({
+    riders:1,customers:1,restaurants:1,rider_capacity:1,near:center });
+  await offline(rider);
+  const waiting=await ready(customer,shop,center);
+  await dispatchNext(waiting.id);
+  await db.query("UPDATE dispatch_jobs SET run_at=now()-interval '1 minute' WHERE order_id=$1",[waiting.id]);
+  assert.deepEqual(await claimJobs(db,8),[]);
+  await http.ping(rider,{...center,lat:35.01});
+  assert.deepEqual(await claimJobs(db,8,500),[],'a fresh rider outside the configured radius must not trigger retries');
+  const next=await ready(customer,shop,center);
+  const [fresh]=await claimJobs(db,1,500);
+  assert.equal(fresh.order_id,next.id);
+  await processJob(db,fresh,500);
+  await db.query('UPDATE dispatch_jobs SET run_at=now() WHERE order_id=$1',[next.id]);
+  await http.ping(rider,center);
+  await dispatchNext(waiting.id);
+  const offer=await findOffer(rider,waiting.id);
+  assert.deepEqual(await claimJobs(db,8),[],'the only slot is reserved');
+  await offline(rider);
+  await db.query("UPDATE offers SET expires_at=clock_timestamp()-interval '1 second' WHERE id=$1",[offer.offer_id]);
+  await db.query('UPDATE dispatch_jobs SET run_at=now() WHERE order_id=$1',[waiting.id]);
+  await dispatchNext(waiting.id);
+  assert.equal((await db.query('SELECT state FROM offers WHERE id=$1',[offer.offer_id])).rows[0].state,'EXPIRED');
+  await http.status(shop,waiting.id,'CANCELLED');
+  await http.ping(rider,center);
+  await withWorkers(async () => { await findOffer(rider,next.id); });
+  await http.status(shop,next.id,'CANCELLED');
+});
+
 test('last slot under parallel dispatch, repeat acceptance and cancellation race',async () => {
   const { customers:[customer],restaurants:[restaurant],riders:[rider] } = await actors(1);
   const orders = await Promise.all(Array.from({ length:12 },() => ready(customer,restaurant)));

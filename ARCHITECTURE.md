@@ -37,7 +37,9 @@ The rider route and tracking query both order drops by distance from pickup, bre
 
 The accept endpoint checks the PostgreSQL clock after acquiring its locks and guards the final update with the deadline. An offer that expires while an accept request waits on a row lock returns `409 OFFER_EXPIRED` without creating an assignment. A retry of an already successful accept returns the recorded assignment.
 
-The worker wakes at the deadline, expires the pending offer and releases its reservation. The next dispatch run skips riders already tried in that round. It keeps retrying READY orders when all riders are unavailable. An accepted rider going offline makes tracking stale and starts the recovery grace period.
+The worker wakes at the deadline, expires the pending offer and releases its reservation. The next dispatch run skips riders already tried in that round. An accepted rider going offline makes tracking stale and starts the recovery grace period.
+
+New jobs and pending offer deadlines have zero misses and always qualify when due. For jobs that already missed, each queue poll checks supply once per distinct restaurant. A fresh rider inside the configured radius must be idle or have room for a second pickup at that restaurant. Otherwise the worker leaves the job in place without renewing a lease, rewriting the row or running the full routing query. A new ping or released slot makes due jobs eligible on the next poll. The normal route, detour, capacity and locking checks still apply. A waiting order remains visible in queue depth until assignment or cancellation.
 
 ## Offline recovery and escalation
 

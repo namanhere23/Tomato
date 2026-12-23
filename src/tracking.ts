@@ -15,8 +15,9 @@ export type TrackingRow = {
 };
 
 export async function readTracking(db: Pool, ids: string[]) {
-  const { rows } = await db.query<TrackingRow>(
-    `SELECT o.id,o.restaurant_id,o.created_at,statement_timestamp() AS as_of,o.status,o.payment_status,o.ready_at,a.rider_id,l.received_at,
+  const { rows } = await db.query<TrackingRow>({
+    name:'tomato-tracking-v1',
+    text:`SELECT o.id,o.restaurant_id,o.created_at,statement_timestamp() AS as_of,o.status,o.payment_status,o.ready_at,a.rider_id,l.received_at,
       (l.received_at IS NULL OR l.received_at <= statement_timestamp()-interval '60 seconds') AS stale,
       ST_Y(l.point::geometry) AS lat,ST_X(l.point::geometry) AS lng,
       ST_Distance(l.point,r.pickup,false) AS to_pickup,
@@ -42,8 +43,9 @@ export async function readTracking(db: Pool, ids: string[]) {
         AND p.restaurant_id=o.restaurant_id AND o.status IN ('READY','PICKED_UP')
       LIMIT 1
     ) partner ON true
-    WHERE o.id=ANY($1::uuid[])`, [ids]
-  );
+    WHERE o.id=ANY($1::uuid[])`,
+    values:[ids]
+  });
   return rows;
 }
 
