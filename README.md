@@ -2,11 +2,13 @@
 
 Tomato Live is a Fastify API and an asynchronous dispatch worker backed by PostgreSQL with PostGIS. OpenAPI is served at `/docs/` and `/docs/json`.
 
-See [ARCHITECTURE.md](ARCHITECTURE.md) for the dispatch invariants, offer timeouts, location write path and deployment layout.
+**Northflank evaluation service** · [Swagger UI](https://p01--tomato-live--pmc89h795z7b.code.run/docs/) · [OpenAPI JSON](https://p01--tomato-live--pmc89h795z7b.code.run/docs/json) · [Readiness](https://p01--tomato-live--pmc89h795z7b.code.run/healthz) · [Admin dashboard](https://p01--tomato-live--pmc89h795z7b.code.run/dashboard)
+
+For a guided demo, use the [technical walkthrough](WALKTHROUGH.md). See [ARCHITECTURE.md](ARCHITECTURE.md) for the dispatch invariants, offer timeouts, location write path and deployment layout.
 
 ## Run locally
 
-Copy `.env.example` to `.env`. Requirements are Node.js 22+, pnpm 10, and PostgreSQL 17 or newer with PostGIS. Use Docker Compose to start the database, or set the database URLs to a compatible instance.
+Copy `.env.example` to `.env` for an isolated local setup. Keep `TEST_DATABASE_URL` on a disposable database, separate from your deployment. Requirements are Node.js 22+, pnpm 10, and PostgreSQL 17 or newer with PostGIS. Use Docker Compose to start the database, or set the database URLs to a compatible instance.
 
 ```sh
 pnpm install --frozen-lockfile
@@ -46,7 +48,13 @@ Start `pnpm worker` in a second terminal. To use containers for the entire stack
    ```
 
    Each `tracking` event carries the order state, assignment, latest rider coordinates and age, stale flag, estimated arrival, and the snapshot time. When several transitions occur between snapshots, the stream sends the intermediate states first as `status` events with `order_id`, `status` and `occurred_at`. Read both event types for a complete timeline. The first event is an immediate snapshot. Reconnect with the same bearer header to obtain the current state. Browser clients can use streaming `fetch` to supply the header. The stream sends heartbeat comments and closes after the final status.
-6. Send `{"order_id":"ORDER_UUID","question":"Why is my order late?"}` to `POST /api/support/ask` with the owner token. Set `META_API_KEY` in the API environment to enable Meta's `muse-spark-1.3`. Set `META_MODEL` to override the default with a compatible Meta text model. The API executes the requested `get_order_facts` tool for the authorized order, returns the facts to the model for response selection, and fills the answer with current database values. When the model skips the tool or the provider is unavailable or unconfigured, the API selects the response locally.
+6. Send `{"order_id":"ORDER_UUID","question":"Why is my order late?"}` to `POST /api/support/ask` with the owner token. Set `META_API_KEY` in the API environment to enable Meta's `muse-spark-1.3`. Set `META_MODEL` to override the default with a compatible Meta text model. The API executes the requested `get_order_facts` tool for the authorized order, returns the facts to the model for response selection, and fills the answer with current database values. When the model skips the tool or the provider is unavailable or unconfigured, the API selects the response locally. The `support.source` field is `muse` only after the tool call, authorized lookup and model selection succeed. It is `fallback` otherwise. The top-level `status`, `delay_reason` and tracking data always come from the database.
+
+To verify the real provider, run the following against your isolated API after building. It creates and cancels one unpaid order, exercises both questions and exits with an error on fallback. The model requests use your provider quota.
+
+```sh
+TOMATO_BASE_URL=https://your-api.example node dist/scripts/check-support.js
+```
 
 The customer may cancel while PLACED. The owning restaurant or admin may cancel before pickup. Paid cancellations create a mock refund record and invalidate the live offer or close the assignment. API errors share the shape `{"error":{"code":"...","message":"...","request_id":"..."}}`.
 
@@ -72,7 +80,7 @@ Scrape `/metrics` with an admin bearer token. Rotate the token before expiry and
 
 - **Before pickup** a rider becomes offline at 60 seconds. After another `REASSIGN_GRACE_SECONDS` (default 30), a worker archives the old acceptance, releases the slot and queues another offer. The original rider loses order access. The next attempt skips that rider.
 - **After pickup** the worker keeps the assignment and opens a contact alert. The alert closes on a fresh ping or completed delivery. Workers scan in batches every five seconds. Alerts are visible inside the dashboard.
-- **Delay forecasts** compare elapsed and projected total time to `DELIVERY_TARGET_MINUTES` (default 30). The model uses recent restaurant trips with similar delivery distances, current dispatch wait and live route ETA. With fewer than five comparable trips it uses documented defaults. Stale tracking yields an unknown numeric delay. This is an estimate against an operational target, not a customer promise. Support receives the forecast as grounded facts. Dashboard polling never calls Muse.
+- **Delay forecasts** compare elapsed and projected total time to `DELIVERY_TARGET_MINUTES` (default 30). The model uses recent restaurant trips with similar delivery distances, current dispatch wait and live route ETA. With fewer than five comparable trips it uses documented defaults. Stale tracking yields an unknown numeric delay. The target is an internal estimate. Support receives the forecast as grounded facts. Dashboard polling never calls Muse.
 - **GPS checks** accept the existing `{lat,lng}` payload plus an optional ISO `observed_at` timestamp. Invalid coordinates return 400. Old, duplicate, out-of-order or excessively future-dated samples cannot refresh presence. A successful response with `stored:false` means the sample was ignored. Large jumps and high speed are advisory flags, retained for review without suspending the rider. The first measured point initializes the movement baseline.
 
 ## Dispatch bonuses
@@ -145,31 +153,46 @@ Each delivery waits 11 seconds after pickup confirmation. Only successful delive
 
 A failed run can leave READY orders seeking riders or picked-up orders awaiting delivery. To isolate a rerun, set `--lat` and `--lng` to a pickup point outside the previous dispatch radius. This changes only the simulated coordinates.
 
-## Deploy to Vercel
+## Deploy on Northflank
 
-Import the GitHub repository in the Vercel dashboard with the repository root as the project directory. Use the Fastify preset and leave the build and output-directory overrides empty. Select Node.js 22.x to match the worker image. `src/index.ts` serves the existing API routes, and `vercel.json` starts one 1 GiB dispatch Daemon from the root Dockerfile. Both run in Singapore (`sin1`), where the evaluator's Neon database is hosted.
+Build the root Dockerfile from the same Git commit for both services in one project. The entrypoint already runs `node dist/src/main.js`. Use a private PostgreSQL 17 addon with PostGIS in the same region. Enable PostGIS once with a database administrator if necessary. Use the same private application connection URI for both services and the migration job.
 
-In **Settings → Environment Variables**, add these values for **Production**.
+| Workload | Command argument | Networking | Environment |
+| --- | --- | --- | --- |
+| tomato-live | Default (`api`) | Public HTTP 3000 with HTTPS at the edge | `DATABASE_URL`, `JWT_SECRET`, `PAYMENT_WEBHOOK_SECRET`, `PORT=3000`, `META_API_KEY`, `META_MODEL=muse-spark-1.3` |
+| tomato-worker | `worker` | No public port | `DATABASE_URL` |
+| One-off migration | `migrate` | No public port | `DATABASE_URL` |
 
-| Variable | Value |
-| --- | --- |
-| `DATABASE_URL` | Neon application connection string with TLS parameters |
-| `JWT_SECRET` | A fresh secret of at least 32 characters, generated with `openssl rand -hex 32` |
-| `PAYMENT_WEBHOOK_SECRET` | `whsec_aiopen_r2_test` for the evaluator |
-| `ENABLE_EVAL_HOOKS` | `true` on the isolated evaluator deployment |
-| `META_API_KEY` | Your Meta Model API key |
-| `META_MODEL` | `muse-spark-1.3` |
+1. For a new database, run the migration job before enabling traffic. Generate a random JWT secret with `openssl rand -hex 32`. A change to this secret invalidates existing bearer tokens.
+2. Only on the isolated evaluator service, set `ENABLE_EVAL_HOOKS=true` and use the designated test signing secret from the API walkthrough. Keep administrator credentials and `TEST_DATABASE_URL` out of runtime variables.
+3. Check `/healthz` for migration readiness, then verify the worker heartbeat on the dashboard. A healthy API can still have a stopped worker.
+4. Keep `DB_POOL_MAX` within the database connection budget across all processes. Each API and worker process defaults to eight connections. Leave headroom for migrations and operations. The API bounds concurrent database work and queues up to 256 waiting requests for up to eight seconds. Excess requests receive `503 DB_BUSY` with `Retry-After`. Polls share one outstanding read per API process in 35 ms windows. SSE releases its admission slot after the initial snapshot. Support can wait for Meta outside the admission queue.
 
-Apply `pnpm build && pnpm migrate` locally before the first deployment to a fresh Neon database. Set the migration process's `DATABASE_URL` to Neon's direct connection string for that run. Check that the database has all three migrations. Use the dashboard's **Production** deployment and give the evaluator a public URL. The [Daemon](https://vercel.com/docs/daemons) starts on Production and is subject to the Hobby plan's monthly quotas. Tracking clients can reconnect for a fresh snapshot when an SSE connection reaches the [Function duration limit](https://vercel.com/docs/functions/configuring-functions/duration).
+## Clean up abandoned simulations
 
-Check `/healthz` and `/docs/` on the live URL, confirm the `dispatch` Daemon has one running instance, and run the evaluator scenario from your terminal:
+Local runs use disposable schemas. Remote runs print a run UUID, tag idempotency keys and attempt cancellation of unfinished pre-pickup orders when a run exits with an error. A process kill or lost network can bypass that step.
+
+In the **evaluation API container shell**, preview candidates with the command below. This is a local operator command and has no public HTTP endpoint.
 
 ```sh
-pnpm build
-TOMATO_BASE_URL=https://your-project.vercel.app \
-  PAYMENT_WEBHOOK_SECRET=whsec_aiopen_r2_test \
-  pnpm simulate --orders 300 --riders 100 --seconds 120
+node dist/scripts/cleanup.js
 ```
+
+Review the run, customer, restaurant and count. Only matching fixture orders unchanged for at least an hour are eligible. Active worker leases, pending or accepted offers, assignments, picked-up orders and terminal orders are excluded. For a verified test run, preview the selection and then apply it.
+
+```sh
+node dist/scripts/cleanup.js --run RUN_UUID
+node dist/scripts/cleanup.js --run RUN_UUID --apply
+```
+
+Older simulations have no run tag. A blank run in the preview is a possible match only. Verify the customer and restaurant against the original simulation before applying. Skip any uncertain group. For these older orders the tool additionally requires a UUID idempotency key, READY state and at least three dispatch misses.
+
+```sh
+node dist/scripts/cleanup.js --customer CUSTOMER_UUID --restaurant RESTAURANT_UUID
+node dist/scripts/cleanup.js --customer CUSTOMER_UUID --restaurant RESTAURANT_UUID --apply
+```
+
+The tool refuses unscoped writes. It rechecks each order under lock and uses normal cancellation, including mock refunds and order history. Cancellation is final. It never truncates tables or fabricates delivery events.
 
 ## Dispatch guarantees and deployment
 

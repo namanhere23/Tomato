@@ -3,7 +3,9 @@ import pg from 'pg';
 import type { Pool, PoolClient } from 'pg';
 
 export function openDb(url: string, options: pg.PoolConfig = {}): Pool {
-  return new pg.Pool({ connectionString: url, max: 8, connectionTimeoutMillis: 5000, ...options });
+  const max = options.max ?? Number(process.env.DB_POOL_MAX ?? 8);
+  if (!Number.isInteger(max) || max<1 || max>64) throw new Error('DB_POOL_MAX must be an integer from 1 to 64');
+  return new pg.Pool({ connectionString:url, connectionTimeoutMillis:5000, idleTimeoutMillis:30000, ...options,max });
 }
 
 export async function transaction<T>(db: Pool, operation: (client: PoolClient) => Promise<T>): Promise<T> {

@@ -81,49 +81,51 @@ export async function lockOrder(client: PoolClient, id: string) {
 }
 
 export async function changeStatus(db: Pool, id: string, actor: Actor, target: Status) {
-  return transaction(db, async client => {
-    const order = await lockOrder(client,id);
-    const { rows: [assignment] } = await client.query<{ rider_id: string }>(
-      'SELECT rider_id FROM assignments WHERE order_id=$1', [id]
+  return transaction(db, client => changeStatusInTransaction(client,id,actor,target));
+}
+
+export async function changeStatusInTransaction(client:PoolClient, id:string, actor:Actor, target:Status) {
+  const order = await lockOrder(client,id);
+  const { rows: [assignment] } = await client.query<{ rider_id: string }>(
+    'SELECT rider_id FROM assignments WHERE order_id=$1', [id]
+  );
+  order.rider_id = assignment?.rider_id ?? null;
+  if (!canSeeOrder(order, actor)) throw missing();
+  const allowedRoles: Record<Status, string[]> = {
+    PLACED: [], ACCEPTED: ['restaurant'], READY: ['restaurant'], PICKED_UP: ['rider'],
+    DELIVERED: ['rider'], CANCELLED: ['customer','restaurant','admin']
+  };
+  if (!allowedRoles[target].includes(actor.role)) throw forbidden();
+  if (order.status === target) return orderJson(order);
+
+  const previous: Partial<Record<Status, Status>> = {
+    ACCEPTED: 'PLACED', READY: 'ACCEPTED', PICKED_UP: 'READY', DELIVERED: 'PICKED_UP'
+  };
+  const legal = target === 'CANCELLED'
+    ? (actor.role === 'customer' ? order.status === 'PLACED' : ['PLACED','ACCEPTED','READY'].includes(order.status))
+    : previous[target] === order.status;
+  if (!legal) throw conflict('ILLEGAL_TRANSITION', 'Order cannot transition to this status');
+  if (target === 'ACCEPTED' && order.payment_status !== 'PAID') {
+    throw conflict('PAYMENT_REQUIRED', 'Payment must succeed before accepting the order');
+  }
+  if (target === 'READY') await client.query('INSERT INTO dispatch_jobs(order_id) VALUES ($1)', [id]);
+
+  if (target === 'CANCELLED' || target === 'DELIVERED') {
+    await client.query('DELETE FROM dispatch_jobs WHERE order_id=$1', [id]);
+    const state = target === 'CANCELLED' ? 'CANCELLED' : 'COMPLETED';
+    await client.query(
+      "UPDATE offers SET state=$2,ended_at=clock_timestamp() WHERE order_id=$1 AND state IN ('PENDING','ACCEPTED')", [id,state]
     );
-    order.rider_id = assignment?.rider_id ?? null;
-    if (!canSeeOrder(order, actor)) throw missing();
-    const allowedRoles: Record<Status, string[]> = {
-      PLACED: [], ACCEPTED: ['restaurant'], READY: ['restaurant'], PICKED_UP: ['rider'],
-      DELIVERED: ['rider'], CANCELLED: ['customer','restaurant','admin']
-    };
-    if (!allowedRoles[target].includes(actor.role)) throw forbidden();
-    if (order.status === target) return orderJson(order);
+  }
 
-    const previous: Partial<Record<Status, Status>> = {
-      ACCEPTED: 'PLACED', READY: 'ACCEPTED', PICKED_UP: 'READY', DELIVERED: 'PICKED_UP'
-    };
-    const legal = target === 'CANCELLED'
-      ? (actor.role === 'customer' ? order.status === 'PLACED' : ['PLACED','ACCEPTED','READY'].includes(order.status))
-      : previous[target] === order.status;
-    if (!legal) throw conflict('ILLEGAL_TRANSITION', 'Order cannot transition to this status');
-    if (target === 'ACCEPTED' && order.payment_status !== 'PAID') {
-      throw conflict('PAYMENT_REQUIRED', 'Payment must succeed before accepting the order');
-    }
-    if (target === 'READY') await client.query('INSERT INTO dispatch_jobs(order_id) VALUES ($1)', [id]);
-
-    if (target === 'CANCELLED' || target === 'DELIVERED') {
-      await client.query('DELETE FROM dispatch_jobs WHERE order_id=$1', [id]);
-      const state = target === 'CANCELLED' ? 'CANCELLED' : 'COMPLETED';
-      await client.query(
-        "UPDATE offers SET state=$2,ended_at=clock_timestamp() WHERE order_id=$1 AND state IN ('PENDING','ACCEPTED')", [id,state]
-      );
-    }
-
-    const refund = target === 'CANCELLED' && order.payment_status === 'PAID';
-    if (refund) await client.query('INSERT INTO mock_refunds(order_id) VALUES ($1)', [id]);
-    const { rows: [updated] } = await client.query<Order>(
-      `UPDATE orders SET status=$2, updated_at=clock_timestamp(),
-       ready_at=CASE WHEN $2='READY' THEN clock_timestamp() ELSE ready_at END,
-       payment_status=CASE WHEN $3 THEN 'REFUNDED' ELSE payment_status END
-       WHERE id=$1 RETURNING *`, [id,target,refund]
-    );
-    await client.query('INSERT INTO order_events(order_id,status) VALUES ($1,$2)', [id,target]);
-    return orderJson({ ...updated, rider_id: order.rider_id });
-  });
+  const refund = target === 'CANCELLED' && order.payment_status === 'PAID';
+  if (refund) await client.query('INSERT INTO mock_refunds(order_id) VALUES ($1)', [id]);
+  const { rows: [updated] } = await client.query<Order>(
+    `UPDATE orders SET status=$2, updated_at=clock_timestamp(),
+     ready_at=CASE WHEN $2='READY' THEN clock_timestamp() ELSE ready_at END,
+     payment_status=CASE WHEN $3 THEN 'REFUNDED' ELSE payment_status END
+     WHERE id=$1 RETURNING *`, [id,target,refund]
+  );
+  await client.query('INSERT INTO order_events(order_id,status) VALUES ($1,$2)', [id,target]);
+  return orderJson({ ...updated, rider_id: order.rider_id });
 }

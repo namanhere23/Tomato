@@ -2,22 +2,54 @@ import { randomUUID } from 'node:crypto';
 import { setTimeout as wait } from 'node:timers/promises';
 import type { Pool } from 'pg';
 import { transaction } from './db.js';
-import { conflict, missing } from './http.js';
+import { busy, conflict, missing } from './http.js';
 import { lockOrder } from './orders.js';
 import { chooseRider } from './routing.js';
 import { recoverOffline } from './recovery.js';
 
 type Job = { order_id: string; lease_token: string; tried_riders: string[]; misses: number };
 
-export async function listOffers(db: Pool, rider: string) {
-  const result = await db.query({
-    name:'tomato-rider-offers-v1',
-    text:`SELECT id AS offer_id,order_id FROM offers
-     WHERE rider_id=$1 AND state='PENDING' AND expires_at > clock_timestamp()
-     ORDER BY expires_at,id`,
-    values:[rider]
+type InboxOffer = { order_id:string; offer_id:string };
+type Waiter = { rider:string; resolve:(value:{ offers:InboxOffer[] })=>void; reject:(error:unknown)=>void };
+
+// A burst of offer polls shares one query. The next window waits for the prior
+// query to finish so slow reads can't take every connection away from writes.
+export function offerInbox(db:Pool) {
+  let waiting:Waiter[] = [];
+  let running = false;
+  async function flush() {
+    const batch = waiting;
+    waiting = [];
+    try {
+      const ids = [...new Set(batch.map(w=>w.rider))];
+      const { rows } = await db.query<InboxOffer & { rider_id:string }>({
+        name:'tomato-offer-inbox-v1',
+        text:`SELECT rider_id,id AS offer_id,order_id FROM offers
+          WHERE rider_id=ANY($1::uuid[]) AND state='PENDING' AND expires_at>clock_timestamp()
+          ORDER BY expires_at,id`,
+        values:[ids]
+      });
+      const byRider = new Map<string,InboxOffer[]>();
+      for (const {rider_id,order_id,offer_id} of rows) {
+        if (!byRider.has(rider_id)) byRider.set(rider_id,[]);
+        byRider.get(rider_id)!.push({order_id,offer_id});
+      }
+      for (const w of batch) w.resolve({offers:byRider.get(w.rider) ?? []});
+    } catch (error) {
+      for (const w of batch) w.reject(error);
+    } finally {
+      if (waiting.length) setTimeout(flush,0);
+      else running = false;
+    }
+  }
+  return (rider:string) => new Promise<{ offers:InboxOffer[] }>((resolve,reject) => {
+    if (waiting.length>=512) return reject(busy());
+    waiting.push({rider,resolve,reject});
+    if (!running) {
+      running = true;
+      setTimeout(flush,35);
+    }
   });
-  return { offers: result.rows };
 }
 
 export async function acceptOffer(db: Pool, rider: string, offerId: string) {

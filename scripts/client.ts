@@ -22,7 +22,7 @@ export function client(base:string,secret:string,transport:ClientTransport = {})
     const headers:Record<string,string> = { ...more };
     if (token) headers.Authorization = `Bearer ${token}`;
     if (body !== undefined) headers['Content-Type']='application/json';
-    const result = await (transport.request ?? fetch)(base+path,{ method,headers,signal:AbortSignal.timeout(12000),
+    const result = await (transport.request ?? fetch)(base+path,{ method,headers,signal:AbortSignal.timeout(path==='/api/support/ask' ? 25000 : 12000),
       body:body === undefined ? undefined : typeof body === 'string' ? body : JSON.stringify(body) })
       .catch(error => { throw new Error(`${method} ${path} could not get a response`,{ cause:error }); });
     const data = await result.json().catch(error => {

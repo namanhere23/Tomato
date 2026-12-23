@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { setTimeout as wait } from 'node:timers/promises';
 import { after, before, test } from 'node:test';
+import { cleanup } from '../src/simulation-cleanup.js';
 import { buildApi } from '../src/api.js';
 import { openDb,migrate } from '../src/db.js';
 import { claimJobs,processJob,runWorker } from '../src/dispatch.js';
@@ -99,6 +100,8 @@ test('exact evaluator fixtures, OpenAPI, and disabled evaluation endpoint',async
   for (const [path,methods] of Object.entries(requiredRoutes)) {
     for (const method of methods) assert.ok(paths[path]?.[method],`OpenAPI is missing ${method.toUpperCase()} ${path}`);
   }
+  const sig = paths['/api/payments/webhook'].post.parameters.find((p:{name:string})=>p.name==='x-signature');
+  assert.equal(sig.required,true);
   const docs = await app.inject('/docs');
   assert.ok(docs.statusCode >= 200 && docs.statusCode < 400);
   assert.equal((await app.inject('/docs/')).statusCode,200);
@@ -403,6 +406,7 @@ test('support executes the authorized tool and returns its facts to Muse Spark',
     assert.equal(result.statusCode,200);
     assert.equal(result.json().status,'PLACED');
     assert.equal(result.json().delay_reason,'PAYMENT_PENDING');
+    assert.deepEqual(result.json().support,{source:'muse',tool:'get_order_facts',model:'muse-spark-1.3'});
     assert.equal(requests.length,2);
     assert.equal(requests[0].model,'muse-spark-1.3');
     assert.equal(requests[0].store,false);
@@ -441,6 +445,7 @@ test('support falls back on skipped tools, invalid arguments, invented statuses 
         headers:{ Authorization:`Bearer ${customer.token}` },payload:{ order_id:order.id,question:'Why is it late?' } });
       assert.equal(result.statusCode,200);
       assert.equal(replies.length,remaining);
+      assert.equal(result.json().support.source,'fallback');
       assert.equal(result.json().status,'PLACED');
       assert.equal(result.json().delay_reason,'PAYMENT_PENDING');
       assert.doesNotMatch(result.json().answer,/delivered/i);
@@ -753,4 +758,40 @@ test('dashboard and metrics require admin for data, expose bounded labels and co
     assert.match(metrics.body,/tomato_assignment_p95_seconds/);
     assert.ok(!metrics.body.includes(order.id) && !metrics.body.includes(admin.token));
   } finally { await configured.close(); }
+});
+
+test('cleanup previews only old simulator fixtures, refunds once and isolates other runs',async () => {
+  const {customers:[customer],restaurants:[restaurant]}=await actors(0);
+  const run=randomUUID();
+  const setup=async(key:string)=>{
+    const order=await http.create(customer,restaurant,key,{lat:near.lat+0.01,lng:near.lng+0.01});
+    await http.payment(order);
+    await http.status(restaurant,order.id,'ACCEPTED');
+    await http.status(restaurant,order.id,'READY');
+    return order.id;
+  };
+  const tagged=await setup(`tomato-sim:${run}:0`);
+  const fresh=await setup(`tomato-sim:${run}:1`);
+  const other=await setup(`tomato-sim:${randomUUID()}:0`);
+  const legacy=await setup(randomUUID());
+  const unrelated=await setup('ordinary-key');
+  await db.query("UPDATE orders SET updated_at=now()-interval '2 hours' WHERE id=ANY($1::uuid[])",[[tagged,other,legacy,unrelated]]);
+  await db.query("UPDATE dispatch_jobs SET misses=100 WHERE order_id=ANY($1::uuid[])",[[legacy,unrelated]]);
+  await assert.rejects(cleanup(db,{apply:true}),/Select one/);
+  await assert.rejects(cleanup(db,{run:'%',apply:true}),/UUID/);
+  const preview=await cleanup(db,{run});
+  assert.equal(preview.eligible,1);
+  assert.equal(preview.cancelled,0);
+  assert.equal((await http.order(customer,tagged)).status,'READY');
+  const applied=await Promise.all([cleanup(db,{run,apply:true}),cleanup(db,{run,apply:true})]);
+  assert.equal(applied[0].cancelled+applied[1].cancelled,1);
+  assert.equal((await http.order(customer,tagged)).payment_status,'REFUNDED');
+  assert.equal((await db.query('SELECT FROM dispatch_jobs WHERE order_id=$1',[tagged])).rowCount,0);
+  assert.equal((await db.query('SELECT FROM mock_refunds WHERE order_id=$1',[tagged])).rowCount,1);
+  assert.equal((await cleanup(db,{restaurant:restaurant.id,customer:customer.id,apply:true})).cancelled,1);
+  assert.equal((await http.order(customer,legacy)).status,'CANCELLED');
+  for (const id of [fresh,other,unrelated]) {
+    assert.equal((await http.order(customer,id)).status,'READY');
+    await http.status(restaurant,id,'CANCELLED');
+  }
 });

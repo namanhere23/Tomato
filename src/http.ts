@@ -15,6 +15,7 @@ export class ApiError extends Error {
     super(message);
   }
 }
+export function busy() { return new ApiError(503, 'DB_BUSY', 'Database is busy. Retry shortly.'); }
 export function missing() { return new ApiError(404, 'NOT_FOUND', 'Resource not found'); }
 export function forbidden() { return new ApiError(403, 'FORBIDDEN', 'Role cannot perform this action'); }
 export function conflict(code: string, message: string) { return new ApiError(409, code, message); }
@@ -70,6 +71,12 @@ export function installErrors(app: FastifyInstance) {
   app.setNotFoundHandler(() => { throw missing(); });
   app.setErrorHandler((error, request, reply) => {
     const failure = error as { statusCode?: number; validation?: unknown };
+    if (error instanceof Error && (error.message==='timeout exceeded when trying to connect'
+        || (error as NodeJS.ErrnoException).code==='53300')) {
+      request.log.warn({ err:error },'Database pool busy');
+      error = busy();
+    }
+    if (error instanceof ApiError && error.code==='DB_BUSY') reply.header('Retry-After','1');
     const status = error instanceof ApiError ? error.statusCode :
       failure.statusCode && failure.statusCode < 500 ? failure.statusCode : 500;
     const code = error instanceof ApiError ? error.code : failure.validation ? 'VALIDATION_ERROR'

@@ -1,4 +1,5 @@
 import { readFile } from 'node:fs/promises';
+import { databaseAdmission } from './admission.js';
 import { operations } from './operations.js';
 import { monitoring } from './metrics.js';
 import { predictions } from './delay.js';
@@ -8,7 +9,7 @@ import swagger from '@fastify/swagger';
 import swaggerUi from '@fastify/swagger-ui';
 import type { Pool } from 'pg';
 import { actorCredentials, seedActors, type ActorSeed } from './actors.js';
-import { acceptOffer, listOffers } from './dispatch.js';
+import { acceptOffer, offerInbox } from './dispatch.js';
 import { ApiError, auth, bearer, coordinates, idParam, installErrors, int, missing, object, text, uuid } from './http.js';
 import { flagGps, ping, type Ping } from './location.js';
 import { changeStatus, createOrder, orderJson, readOrder, statuses, type CreateOrder, type Status } from './orders.js';
@@ -39,6 +40,8 @@ export async function buildApi(db: Pool, config: ApiConfig) {
 
 export async function registerApi(app: FastifyInstance, db: Pool, config: ApiConfig) {
   installErrors(app);
+  const listOffers = offerInbox(db);
+  databaseAdmission(app,db.options.max ?? 8);
   await app.register(swagger,{
     openapi: { info: { title: 'Tomato Live', version: '1.0.0' }, components: {
       securitySchemes: { bearerAuth: { type:'http',scheme:'bearer',bearerFormat:'JWT' } }
@@ -141,7 +144,7 @@ export async function registerApi(app: FastifyInstance, db: Pool, config: ApiCon
       response:{ ...limitedResponse,200:object({ offers:array(object({ offer_id:uuid,order_id:uuid })) }) } }
   },async request => {
     if (request.params.id.toLowerCase() !== request.user.sub) throw missing();
-    return listOffers(db,request.user.sub);
+    return listOffers(request.user.sub);
   });
 
   app.get<{ Params:{ id:string } }>('/api/riders/:id/route',{
@@ -195,7 +198,9 @@ export async function registerApi(app: FastifyInstance, db: Pool, config: ApiCon
     webhook.addContentTypeParser('application/json',{ parseAs:'buffer' },(_request,raw,done) => done(null,raw));
     webhook.post<{ Body:Buffer; Headers:{ 'x-signature'?:string } }>('/api/payments/webhook',{
       schema:{ summary:'Signed mock payment event',body:paymentSchema,
-        headers:{ type:'object',properties:{ 'x-signature':{ type:'string' } } } },
+        headers:{ type:'object',required:['x-signature'],properties:{
+          'x-signature':{ type:'string',description:'t=<Unix seconds>,v1=<hex HMAC-SHA256 of timestamp, dot and exact raw JSON body>' }
+        } } },
       // Preserve the unparsed JSON for signature verification, followed by validation in paymentWebhook.
       validatorCompiler: () => () => true
     },async request => paymentWebhook(db,config.paymentSecret,request.headers['x-signature'],request.body ?? Buffer.alloc(0)));

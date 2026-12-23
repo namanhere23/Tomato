@@ -133,5 +133,6 @@ export async function askSupport(db: Pool, actor: Actor, orderId: string, questi
   }
   await db.query('INSERT INTO support_checks(order_id,reason,facts) VALUES ($1,$2,$3)',
     [order.id,reason,JSON.stringify(facts)]);
-  return { answer:sentences.join(' '), delay_reason:reason, forecast, ...value };
+  const support = selected ? { source:'muse',model:options.model,tool:orderTool.name } : { source:'fallback' };
+  return { answer:sentences.join(' '), delay_reason:reason, support, forecast, ...value };
 }

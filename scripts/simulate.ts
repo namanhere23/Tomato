@@ -40,6 +40,9 @@ async function scenario(base:string, db?:Pool, transport?:ClientTransport) {
   const actors = await api.actors({ riders,customers:1,restaurants:1,near,rider_capacity:2 });
   const customer = actors.customers[0];
   const restaurant = actors.restaurants[0];
+  const runId = randomUUID();
+  console.error('Simulation run',runId);
+  const unfinished = new Set<string>();
   const clock = performance.now();
   const deadline = clock+seconds*1000;
   const spread = (seconds-20)*1000/Math.max(1,count-1);
@@ -159,6 +162,7 @@ async function scenario(base:string, db?:Pool, transport?:ClientTransport) {
         const readyAt = readyStarted.get(offer.order_id)!;
         readyToAcceptMs.push(performance.now()-readyAt);
         await api.status(rider,offer.order_id,'PICKED_UP');
+        unfinished.delete(offer.order_id);
         const pickedUp = performance.now();
         readyToPickupMs.push(pickedUp-readyAt);
         lastPickup = Number(((pickedUp-clock)/1000).toFixed(3));
@@ -183,11 +187,13 @@ async function scenario(base:string, db?:Pool, transport?:ClientTransport) {
     }
   });
   const consumers = Promise.all(fulfillment).catch(recordFailure);
-  const producer = Promise.all(Array.from({ length:count },async (_,index) => {
+  const producers = Array.from({ length:count },async (_,index) => {
     await pause(spread*index);
     if (stop.signal.aborted) return;
     const started = performance.now();
-    const order = await api.create(customer,restaurant,undefined,deliveryPoint);
+    const order = await api.create(customer,restaurant,`tomato-sim:${runId}:${index}`,deliveryPoint);
+    unfinished.add(order.id);
+    if (stop.signal.aborted) return;
     // Payment changes payment_status only. Keep PLACED until both operations complete.
     await Promise.all([subscribe(order),api.payment(order)]);
     await api.status(restaurant,order.id,'ACCEPTED');
@@ -195,7 +201,8 @@ async function scenario(base:string, db?:Pool, transport?:ClientTransport) {
     await api.status(restaurant,order.id,'READY');
     createToReadyMs.push(performance.now()-started);
     readyOrders.push(order);
-  })).catch(recordFailure);
+  });
+  const producer = Promise.all(producers).catch(recordFailure);
   // Observe all independently started tasks immediately so a failure stops the run.
   void Promise.allSettled([producer,motion,consumers]);
 
@@ -269,13 +276,30 @@ async function scenario(base:string, db?:Pool, transport?:ClientTransport) {
   } finally {
     clearInterval(timer);
     stop.abort();
-    await Promise.allSettled([producer,motion,consumers,...fulfillment,...streams,...deliveries.values()]);
+    await Promise.allSettled([...producers,motion,consumers,...fulfillment]);
+    await Promise.allSettled([...streams,...deliveries.values()]);
+    // A remote failure must not leave our READY orders competing with the next run.
+    // Only use this run's restaurant credentials. Never force a terminal transition.
+    if (!db && unfinished.size) {
+      const pending = [...unfinished];
+      let cancelled = 0;
+      await Promise.all(Array.from({length:4},async () => {
+        while (pending.length) {
+          const id = pending.pop()!;
+          try {
+            await api.status(restaurant,id,'CANCELLED');
+            cancelled++;
+          } catch { /* A racing pickup is protected by the normal state machine. */ }
+        }
+      }));
+      console.error('Run cleanup', { runId,cancelled,remaining:unfinished.size-cancelled });
+    }
   }
 }
 
 if (values.local) {
-  const url = process.env.TEST_DATABASE_URL ?? process.env.DATABASE_URL;
-  assert.ok(url,'Set TEST_DATABASE_URL or DATABASE_URL for a PostgreSQL/PostGIS instance');
+  const url = process.env.TEST_DATABASE_URL;
+  assert.ok(url,'Set TEST_DATABASE_URL to a disposable PostgreSQL/PostGIS instance');
   const schema = `tomato_sim_${randomUUID().replaceAll('-','')}`;
   const root = openDb(url);
   const options = { options:`-c search_path=${schema},public` };
