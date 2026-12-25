@@ -371,6 +371,13 @@ test('JWT, role, input validation and admin cancellation checks',async () => {
   await assert.rejects(http.status(customer,order.id,'READY'),rejects('FORBIDDEN',403));
   await assert.rejects(http.ping(rider,{ lat:91,lng:0 }),rejects('VALIDATION_ERROR',400));
   await assert.rejects(http.send('POST','/api/orders',customer.token,http.makeBody(restaurant.id)),rejects('VALIDATION_ERROR',400));
+  for(const [key,sku] of [['   ','eval-meal'],[randomUUID(),' \t ']]){
+    const result=await app.inject({method:'POST',url:'/api/orders',
+      headers:{authorization:'Bearer '+customer.token,'idempotency-key':key},
+      payload:{...http.makeBody(restaurant.id),items:[{sku,quantity:1}]}});
+    assert.equal(result.statusCode,400);
+    assert.equal(result.json().error.code,'VALIDATION_ERROR');
+  }
   const id = randomUUID();
   await db.query("INSERT INTO actors (id,role) VALUES ($1,'admin')",[id]);
   const admin = { id, token:await auth(cfg.jwtSecret).sign({ sub:id,role:'admin' }) };
@@ -378,6 +385,38 @@ test('JWT, role, input validation and admin cancellation checks',async () => {
   assert.equal((await http.status(admin,order.id,'CANCELLED')).status,'CANCELLED');
   await assert.rejects(http.status(restaurant,order.id,'ACCEPTED'),rejects('ILLEGAL_TRANSITION'));
   await db.query('DELETE FROM rider_locations WHERE rider_id=$1',[rider.id]);
+});
+
+test('support rejects blank and invalid questions before quota, model calls or support logging',async()=>{
+  const {customers:[customer],restaurants:[restaurant]}=await actors(0);
+  const order=await http.create(customer,restaurant);
+  const prompts:string[]=[];
+  const configured=await buildApi(db,{...cfg,support:{...cfg.support,apiKey:'fixture',request:async (_,init)=>{
+    prompts.push(JSON.parse(String(init?.body)).input[0].content[0].text);
+    return Response.json({output:[]});
+  }}});
+  const ask=(question:unknown)=>configured.inject({method:'POST',url:'/api/support/ask',
+    headers:{authorization:'Bearer '+customer.token},payload:{order_id:order.id,question}});
+  try {
+    for(const question of ['', '   ', '\t\r\n', '\u00a0\u2003\u3000', null, 42, 'x'.repeat(501)]){
+      const response=await ask(question);
+      assert.equal(response.statusCode,400);
+      const {error}=response.json();
+      assert.deepEqual(Object.keys(error).sort(),['code','message','request_id']);
+      assert.equal(error.code,'VALIDATION_ERROR');
+      assert.ok(error.message && error.request_id);
+    }
+    assert.equal(prompts.length,0);
+    assert.equal((await db.query('SELECT 1 FROM support_checks WHERE order_id=$1',[order.id])).rowCount,0);
+    const response=await ask('  Where is my order?\n');
+    assert.equal(response.statusCode,200);
+    assert.equal(response.headers['x-ratelimit-remaining'],'9');
+    assert.deepEqual(prompts,['Where is my order?']);
+    assert.equal((await ask('x'.repeat(500))).statusCode,200);
+  } finally {
+    await configured.close();
+    await http.status(customer,order.id,'CANCELLED');
+  }
 });
 
 test('support executes the authorized tool and returns its facts to Muse Spark',async () => {
@@ -446,6 +485,66 @@ test('fallback explains delayed confirmation for natural questions without a mod
     assert.match(result.answer,/restaurant has not accepted/i,question);
   }
   await http.status(customer,order.id,'CANCELLED');
+});
+
+test('fallback includes the known reason for compound progress and delay questions',async()=>{
+  const {customers:[customer],restaurants:[restaurant]}=await actors(0);
+  const order=await http.create(customer,restaurant);
+  await http.payment(order);
+  const questions=[
+    'Where is my food and why is it late?',
+    'Where is my order? It should have arrived by now. What happened?',
+    "Any ETA? It's been ages, what's going on?",
+    "What's the status? My food still hasn't shown up.",
+    'Where is it? What is holding it up?',
+    'Where is my order and what caused the delay?',
+    'Where is it? What’s the holdup?',
+    'Any update? My order is overdue.',
+    'Can I track it? What is the hold-up?',
+    'Where is the rider? What is keeping my food from arriving?'
+  ];
+  for(const question of questions){
+    const result=await http.send<{answer:string;status:string;delay_reason:string;support:{source:string}}>(
+      'POST','/api/support/ask',customer.token,{order_id:order.id,question});
+    assert.equal(result.support.source,'fallback');
+    assert.equal(result.status,'PLACED');
+    assert.equal(result.delay_reason,'RESTAURANT_CONFIRMATION_PENDING');
+    assert.match(result.answer,/order is placed/i,question);
+    assert.match(result.answer,/restaurant has not accepted/i,question);
+  }
+  await http.status(customer,order.id,'CANCELLED');
+});
+
+test('progress and implied delays use current dispatch evidence without guessing a cause',async()=>{
+  const center={lat:24,lng:75};
+  const {customers:[customer],restaurants:[shop],riders:[rider]}=await http.actors({
+    riders:1,restaurants:1,customers:1,rider_capacity:1,near:center
+  });
+  const order=await ready(customer,shop,{...center,lat:24.01});
+  const ask=(question:string)=>http.send<{answer:string;delay_reason:string;eta_seconds:number|null}>(
+    'POST','/api/support/ask',customer.token,{order_id:order.id,question});
+  const waiting=await ask('Where is my order?');
+  assert.equal(waiting.delay_reason,'AWAITING_RIDER');
+  assert.match(waiting.answer,/waiting for a rider assignment/i);
+  await dispatchNext(order.id);
+  assert.match((await ask('Any update?')).answer,/offer is awaiting a response/i);
+  await http.accept(rider,await findOffer(rider,order.id));
+  const progress=await ask('Where is my order?');
+  assert.match(progress.answer,/assigned for pickup/i);
+  assert.doesNotMatch(progress.answer,/delay reason/i);
+  const question="Any ETA? It's been ages, what's going on?";
+  const combined=await ask(question);
+  assert.equal(combined.delay_reason,'UNKNOWN');
+  assert.match(combined.answer,/assigned for pickup/i);
+  assert.match(combined.answer,/estimated arrival/i);
+  assert.match(combined.answer,/does not establish a delay reason/i);
+  await db.query("UPDATE rider_locations SET received_at=now()-interval '61 seconds' WHERE rider_id=$1",[rider.id]);
+  const stale=await ask(question);
+  assert.equal(stale.delay_reason,'RIDER_LOCATION_STALE');
+  assert.equal(stale.eta_seconds,null);
+  assert.equal(stale.answer.match(/location/gi)?.length,1);
+  assert.doesNotMatch(stale.answer,/estimated arrival/i);
+  await http.status(shop,order.id,'CANCELLED');
 });
 
 test('an incomplete model intent cannot hide explicit delay or progress questions',async()=>{

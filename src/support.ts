@@ -16,8 +16,9 @@ type TrackingRow = Awaited<ReturnType<typeof readTracking>>[number];
 // Keep both parts of a compound question, even when the model picks only one.
 // If intent is unclear, include the grounded explanation alongside progress.
 function answerIntent(question:string, selected?:Intent):Intent {
-  const progress = /\b(where|status|location|track(?:ing)?|eta|when|progress)\b/i.test(question);
-  const delay = /\b(why|late|delay(?:ed|s)?|overdue|wait(?:ing)?|stuck|long|forever|hold(?:ing)? up|behind schedule)\b/i.test(question);
+  const progress = /\b(where|status|location|track(?:ing)?|eta|when|progress|updates?)\b/i.test(question);
+  const delay = /\b(why|late|delay(?:ed|s)?|overdue|wait(?:ing)?|stuck|long|forever|behind schedule)\b/i.test(question)
+    || /\b(hold[ -]?up|holding (?:it |things )?up|by now|been ages|still hasn['’]t|keeping .+ from arriving)\b/i.test(question);
   if (selected === 'both' || (progress && delay)) return 'both';
   if (delay) return selected === 'where' ? 'both' : 'late';
   if (progress) return selected === 'late' ? 'both' : 'where';
@@ -130,11 +131,12 @@ export async function askSupport(db: Pool, actor: Actor, orderId: string, questi
   const labels = { PLACED:'placed', ACCEPTED:'accepted by the restaurant', READY:'ready for pickup',
     PICKED_UP:'picked up', DELIVERED:'delivered', CANCELLED:'cancelled' };
   const sentences = [`Your order is ${labels[value.status]}.`];
-  if (intent !== 'late' && value.rider_id) {
-    if (value.stale) sentences.push('The rider location is stale.');
-    else sentences.push(value.status === 'READY' ? 'A rider is assigned for pickup.' : 'The rider is on the delivery leg.');
+  if (intent !== 'late' && value.rider_id && !value.stale) {
+    sentences.push(value.status === 'READY' ? 'A rider is assigned for pickup.' : 'The rider is on the delivery leg.');
   }
-  if (intent !== 'where' && !(intent === 'both' && value.stale)) sentences.push(explanations[reason]);
+  // A known pending step also explains progress, even when the wording or
+  // model selection misses an implied delay. Never guess a cause from the prompt.
+  if (reason !== 'UNKNOWN' || intent !== 'where') sentences.push(explanations[reason]);
   if (value.eta_seconds && value.eta_seconds > 0) {
     sentences.push(`Estimated arrival is in ${Math.ceil(value.eta_seconds/60)} min.`);
   }

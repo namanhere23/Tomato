@@ -23,9 +23,10 @@ export type ApiConfig = {
   jwtSecret: string; paymentSecret: string; evalHooks: boolean; logger?: boolean;
   dispatchRadius?: number; trackingInterval?: number; support: SupportOpts;
 };
+const nonBlankText = (maxLength:number) => ({ ...text(1,maxLength),pattern:'\\S' });
 const actorSchema = object({ id: uuid, token: text(1,4096) });
 const paymentSchema = object({
-  id: text(1,200), type: { const: 'payment.succeeded' },
+  id: nonBlankText(200), type: { const: 'payment.succeeded' },
   data: object({ order_id: uuid, amount: int(1,2147483647) })
 });
 const array = (items: unknown) => ({ type: 'array', items });
@@ -126,9 +127,9 @@ export async function registerApi(app: FastifyInstance, db: Pool, config: ApiCon
 
   app.post<{ Body:CreateOrder; Headers:{ 'idempotency-key': string } }>('/api/orders',{
     preHandler:signedIn('customer'), schema:{ security:bearer,
-      headers: { ...object({ 'idempotency-key':text(1,200) }), additionalProperties:true },
+      headers: { ...object({ 'idempotency-key':nonBlankText(200) }), additionalProperties:true },
       body:object({ restaurant_id:uuid,delivery:coordinates,items:{
-        type:'array',minItems:1,maxItems:50,items:object({ sku:text(1,100),quantity:int(1,100) })
+        type:'array',minItems:1,maxItems:50,items:object({ sku:nonBlankText(100),quantity:int(1,100) })
       } }), response:{ 201:{ description:'Created order snapshot',type:'object',additionalProperties:true,
         required:['id','status','total'],properties:{ id:uuid,status:{ enum:statuses },total:{ type:'integer' } } } }
     }
@@ -209,9 +210,11 @@ export async function registerApi(app: FastifyInstance, db: Pool, config: ApiCon
   });
 
   app.post<{ Body:{ order_id:string; question:string } }>('/api/support/ask',{
-    preHandler:[signedIn('customer'),actorLimit(10)],schema:{ security:bearer,body:object({ order_id:uuid,question:text(1,500) }),
-      description:'10 support requests per minute per customer.',response:limitedResponse }
-  },async request => askSupport(db,request.user,request.body.order_id,request.body.question,support));
+    preHandler:[signedIn('customer'),actorLimit(10)],schema:{
+      security:bearer,body:object({ order_id:uuid,question:nonBlankText(500) }),
+      description:'Questions must contain a non-whitespace character. 10 support requests per minute per customer.',
+      response:limitedResponse }
+  },async request => askSupport(db,request.user,request.body.order_id,request.body.question.trim(),support));
 
   await app.register(async webhook => {
     webhook.removeContentTypeParser('application/json');
