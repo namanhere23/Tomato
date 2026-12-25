@@ -4,6 +4,15 @@ import { dispatchPressure } from './routing.js';
 import { readTracking } from './tracking.js';
 import type { ApiConfig } from './api.js';
 
+// Evaluate heartbeats against the database clock for both the dashboard and probe.
+const workerAge = '(SELECT extract(epoch FROM statement_timestamp()-last_sweep)::float8 FROM dispatch_health)';
+const freshHeartbeat = (seconds:number|null) => seconds!=null && seconds>=0 && seconds<20;
+
+export async function workerReady(db:Pool) {
+  const {rows:[row]} = await db.query(`SELECT ${workerAge} AS age`);
+  return freshHeartbeat(row.age);
+}
+
 export async function totals(db:Pool) {
   const { rows:[stats] } = await db.query(`
     WITH fleet AS (
@@ -33,8 +42,8 @@ export async function totals(db:Pool) {
       (SELECT count(*)::int FROM rider_incidents WHERE kind='REQUEUED'
         AND created_at>=statement_timestamp()-interval '24 hours') AS requeued_24h,
       (SELECT coalesce(sum(occurrences),0)::float8 FROM gps_flags) AS gps_anomalies,
-      (SELECT extract(epoch FROM statement_timestamp()-last_sweep)::float8 FROM dispatch_health) AS worker_age_seconds`);
-  return { ...stats,worker_up:Number(stats.worker_age_seconds!=null && stats.worker_age_seconds<20) };
+      ${workerAge} AS worker_age_seconds`);
+  return { ...stats,worker_up:Number(freshHeartbeat(stats.worker_age_seconds)) };
 }
 
 export async function operations(db:Pool,config:ApiConfig) {

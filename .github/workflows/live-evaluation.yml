@@ -27,7 +27,9 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - run: pnpm build
       - name: Check deployment readiness
-        run: curl --fail --silent --show-error --max-time 15 "$TOMATO_BASE_URL/healthz"
+        run: |
+          curl --fail --silent --show-error --max-time 15 "$TOMATO_BASE_URL/healthz"
+          curl --fail --silent --show-error --max-time 15 "$TOMATO_BASE_URL/healthz/worker"
       - name: Three consecutive trials with separate pickup areas
         shell: bash
         run: |

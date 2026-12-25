@@ -1,5 +1,29 @@
 import type { Pool, PoolClient } from 'pg';
 
+// Use the same guard as chooseRider, including for an offer in slot 2.
+// Acceptance and pickup take this lock before touching any pending jobs.
+export async function lockRiderRoute(client:PoolClient, rider:string) {
+  await client.query('SELECT 1 FROM rider_slots WHERE rider_id=$1 AND slot=1 FOR UPDATE',[rider]);
+}
+
+// Call after locking the route, in a separate statement so we see reservations
+// committed while waiting. Lock the job before the offer, as expiry and cancellation
+// do. Leave accepted stops alone and keep tried_riders for the next dispatch.
+export async function withdrawPendingOffers(client:PoolClient, rider:string) {
+  await client.query(`
+    WITH pending AS MATERIALIZED (
+      SELECT f.id FROM offers f JOIN dispatch_jobs j ON j.order_id=f.order_id
+      WHERE f.rider_id=$1 AND f.state='PENDING' FOR UPDATE OF j
+    ), withdrawn AS (
+      UPDATE offers f SET ended_at=clock_timestamp(),
+        state=CASE WHEN f.expires_at<=clock_timestamp() THEN 'EXPIRED' ELSE 'CANCELLED' END
+      FROM pending p WHERE f.id=p.id AND f.state='PENDING'
+      RETURNING f.order_id
+    )
+    UPDATE dispatch_jobs j SET run_at=clock_timestamp(),lease_token=NULL,lease_until=NULL,misses=0
+    FROM withdrawn w WHERE j.order_id=w.order_id`,[rider]);
+}
+
 // Both callers use the same pickup area and thresholds. A busy rider may have
 // two rows in nearby. Only riders with no live offer contribute to idle supply.
 // Materialize policy so a nested loop cannot recount every job for each rider.

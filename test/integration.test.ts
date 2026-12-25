@@ -81,6 +81,8 @@ test('exact evaluator fixtures, OpenAPI, and disabled evaluation endpoint',async
   assert.equal(contract.statusCode,200);
   const { paths } = contract.json();
   const requiredRoutes = {
+    '/healthz':['get'],
+    '/healthz/worker':['get'],
     '/api/orders':['post'],
     '/api/orders/{id}':['get'],
     '/api/orders/{id}/status':['post'],
@@ -426,6 +428,43 @@ test('support executes the authorized tool and returns its facts to Muse Spark',
   } finally { await configured.close(); }
 });
 
+test('fallback explains delayed confirmation for natural questions without a model key',async()=>{
+  const {customers:[customer],restaurants:[restaurant]}=await actors(0);
+  const order=await http.create(customer,restaurant);
+  await http.payment(order);
+  const questions=[
+    'Why is it late?', 'Why is my order delayed?', 'Why is it taking so long?',
+    'What is causing the delay?', "Why hasn't my food arrived yet?", 'What is holding up my order?',
+    'Why am I still waiting?', 'Why is my order overdue?', 'Why is the delivery running behind schedule?',
+    'Why is it taking forever?'
+  ];
+  for (const question of questions) {
+    const result=await http.send<{answer:string;delay_reason:string;support:{source:string}}>(
+      'POST','/api/support/ask',customer.token,{order_id:order.id,question});
+    assert.equal(result.support.source,'fallback');
+    assert.equal(result.delay_reason,'RESTAURANT_CONFIRMATION_PENDING');
+    assert.match(result.answer,/restaurant has not accepted/i,question);
+  }
+  await http.status(customer,order.id,'CANCELLED');
+});
+
+test('an incomplete model intent cannot hide explicit delay or progress questions',async()=>{
+  const {customers:[customer],restaurants:[restaurant]}=await actors(0);
+  const order=await http.create(customer,restaurant);
+  const configured=await buildApi(db,{...cfg,support:{...cfg.support,apiKey:'fixture',request:async (_,init)=>{
+    const tool={type:'function_call',name:'get_order_facts',arguments:'{}',call_id:'fixture'};
+    const message={type:'message',content:[{type:'output_text',text:'where'}]};
+    return Response.json({output:[JSON.parse(String(init?.body)).tools ? tool : message]});
+  }}});
+  try {
+    const result=await configured.inject({method:'POST',url:'/api/support/ask',
+      headers:{authorization:'Bearer '+customer.token},payload:{order_id:order.id,question:'Why is it late?'}});
+    assert.equal(result.json().support.source,'muse');
+    assert.match(result.json().answer,/Payment has not succeeded/);
+  } finally {await configured.close();}
+  await http.status(customer,order.id,'CANCELLED');
+});
+
 test('support falls back on skipped tools, invalid arguments, invented statuses and provider failures',async () => {
   const { customers:[customer],restaurants:[restaurant] } = await actors(0);
   const order = await http.create(customer,restaurant);
@@ -507,6 +546,90 @@ test('shared pickup, shortest drop order, private ETA and releasing a completed 
   assert.equal((await route(rider)).batched,false);
   await http.status(rider,far.id,'DELIVERED');
   assert.deepEqual((await route(rider)).stops,[]);
+});
+
+async function pendingPair(lat:number) {
+  const center={lat,lng:75};
+  const {riders:[rider,backup],customers:[customer],restaurants:[shop]}=await http.actors({
+    riders:2,customers:1,restaurants:1,rider_capacity:2,near:center
+  });
+  await http.ping(backup,{...center,lat:lat+0.02});
+  const first=await ready(customer,shop,{...center,lat:lat+0.009});
+  await dispatchNext(first.id);
+  await http.accept(rider,await findOffer(rider,first.id));
+  const second=await ready(customer,shop,{...center,lat:lat+0.01});
+  await dispatchNext(second.id);
+  return {rider,backup,customer,shop,first,second,pending:await findOffer(rider,second.id)};
+}
+
+test('pickup withdraws a pending companion, preserves ETA and immediately offers it to another rider',async()=>{
+  const {rider,backup,customer,first,second,pending}=await pendingPair(20);
+  await http.status(rider,first.id,'PICKED_UP');
+  assert.deepEqual((await http.offers(rider)).offers,[]);
+  await http.ping(rider,{lat:20.006,lng:75});
+  const before=await trackingNow(customer,first.id);
+  await assert.rejects(http.accept(rider,pending),rejects('OFFER_UNAVAILABLE'));
+  assert.equal((await trackingNow(customer,first.id)).eta_seconds,before.eta_seconds);
+  assert.deepEqual((await route(rider)).stops.map(s=>s.type),['dropoff']);
+  const answer=await http.send<{answer:string}>('POST','/api/support/ask',customer.token,{
+    order_id:first.id,question:'Where is my rider and why is my order late?'
+  });
+  assert.match(answer.answer,/delivery leg/);
+  assert.match(answer.answer,/does not establish a delay reason/);
+  await dispatchNext(second.id);
+  await http.accept(backup,await findOffer(backup,second.id));
+  assert.equal((await http.order(customer,second.id)).rider_id,backup.id);
+  await http.status(rider,first.id,'DELIVERED');
+  await http.status(backup,second.id,'PICKED_UP');
+  await http.status(backup,second.id,'DELIVERED');
+});
+
+test('acceptance rechecks an old pending offer against a rider already in transit',async()=>{
+  const {rider,shop,first,second,pending}=await pendingPair(21);
+  // Reproduce a pickup committed by the previous version without withdrawing its companion.
+  await db.query("UPDATE orders SET status='PICKED_UP' WHERE id=$1",[first.id]);
+  await assert.rejects(http.accept(rider,pending),rejects('OFFER_UNAVAILABLE'));
+  assert.deepEqual((await http.offers(rider)).offers,[]);
+  const [job]=await claimJobs(db,1);
+  assert.equal(job.order_id,second.id);
+  await http.status(shop,second.id,'CANCELLED');
+  await http.status(rider,first.id,'DELIVERED');
+});
+
+test('concurrent acceptance and pickup serialize on the same rider guard',async()=>{
+  const {rider,shop,customer,first,second,pending}=await pendingPair(22);
+  const blocker=await db.connect();
+  try {
+    await blocker.query('BEGIN');
+    await blocker.query('SELECT 1 FROM rider_slots WHERE rider_id=$1 AND slot=1 FOR UPDATE',[rider.id]);
+    const race=Promise.allSettled([http.status(rider,first.id,'PICKED_UP'),http.accept(rider,pending)]);
+    let blocked=0;
+    for(let attempt=0;attempt<50 && blocked<2;attempt++){
+      const result=await root.query(
+        "SELECT 1 FROM pg_stat_activity WHERE application_name=$1 AND wait_event_type='Lock'",[schema]);
+      blocked=result.rows.length;
+      if(blocked<2) await wait(20);
+    }
+    await blocker.query('COMMIT');
+    const [pickup,acceptance]=await race;
+    assert.equal(blocked,2);
+    assert.equal(pickup.status,'fulfilled');
+    assert.deepEqual((await http.offers(rider)).offers,[]);
+    const current=await http.order(customer,second.id);
+    if(acceptance.status==='rejected'){
+      assert.ok(rejects('OFFER_UNAVAILABLE')(acceptance.reason));
+      assert.equal(current.rider_id,null);
+      assert.equal((await claimJobs(db,1))[0]?.order_id,second.id);
+    } else {
+      assert.equal(current.rider_id,rider.id);
+      assert.equal((await route(rider)).batched,true);
+    }
+  } finally {
+    await blocker.query('ROLLBACK');
+    blocker.release();
+  }
+  await http.status(shop,second.id,'CANCELLED');
+  await http.status(rider,first.id,'DELIVERED');
 });
 
 test('only local surge admits a 15% detour and cancelling the companion restores a solo route',async () => {
@@ -708,6 +831,27 @@ test('location anomalies flag impossible movement, reject malformed coordinates 
   assert.equal(result.rows[0].lat,17.02);
 });
 
+test('confirmation wait affects delivery risk but never counts as preparation time',async()=>{
+  const {customers:[customer],restaurants:[shop]}=await actors(0);
+  const order=await http.create(customer,shop);
+  const forecast=()=>http.send<{reason:string;recommended_action:string;age_seconds:number;delay_risk:string}>(
+    'GET',`/api/orders/${order.id}/delay`,customer.token);
+  await db.query("UPDATE orders SET created_at=now()-interval '25 minutes' WHERE id=$1",[order.id]);
+  assert.equal((await forecast()).reason,'PAYMENT_PENDING');
+  await http.payment(order);
+  const placed=await forecast();
+  assert.equal(placed.reason,'RESTAURANT_CONFIRMATION_PENDING');
+  assert.equal(placed.recommended_action,'CONTACT_RESTAURANT');
+  await http.status(shop,order.id,'ACCEPTED');
+  const accepted=await forecast();
+  assert.equal(accepted.reason,'DELIVERY_WINDOW');
+  assert.equal(accepted.delay_risk,'HIGH');
+  assert.ok(accepted.age_seconds>=25*60);
+  await db.query("UPDATE order_events SET occurred_at=now()-interval '13 minutes' WHERE order_id=$1 AND status='ACCEPTED'",[order.id]);
+  assert.equal((await forecast()).reason,'PREPARATION_OVERRUN');
+  await http.status(shop,order.id,'CANCELLED');
+});
+
 test('delay forecasts learn comparable trips and isolate different restaurant histories',async () => {
   const center={lat:17,lng:75};
   const { riders:[rider],customers:[customer],restaurants:[shop,other] }=await http.actors({
@@ -718,16 +862,54 @@ test('delay forecasts learn comparable trips and isolate different restaurant hi
     await http.accept(rider,await findOffer(rider,trip.id));
     await http.status(rider,trip.id,'PICKED_UP');
     await http.status(rider,trip.id,'DELIVERED');
-    await db.query("UPDATE orders SET created_at=ready_at-interval '40 minutes' WHERE id=$1",[trip.id]);
+    // Forty minutes before acceptance and six minutes in the kitchen.
+    await db.query("UPDATE orders SET created_at=ready_at-interval '46 minutes' WHERE id=$1",[trip.id]);
+    await db.query(`UPDATE order_events e SET occurred_at=o.ready_at-interval '6 minutes'
+      FROM orders o WHERE o.id=$1 AND e.order_id=o.id AND e.status='ACCEPTED'`,[trip.id]);
   }
   for (const restaurant of [shop,other]) {
     const order=await http.create(customer,restaurant,undefined,center);
-    const forecast=await http.send<any>('GET',`/api/orders/${order.id}/delay`,customer.token);
+    await http.payment(order);
+    await http.status(restaurant,order.id,'ACCEPTED');
+    const read=()=>http.send<{baseline:string;delay_risk:string;history_samples:number;reason:string}>(
+      'GET',`/api/orders/${order.id}/delay`,customer.token);
+    const forecast=await read();
     assert.equal(forecast.baseline,restaurant===shop?'NEAREST_TRIPS':'DEFAULT');
-    assert.equal(forecast.delay_risk,restaurant===shop?'HIGH':'LOW');
+    assert.equal(forecast.delay_risk,'LOW');
     assert.equal(forecast.history_samples,restaurant===shop?5:0);
-    await http.status(customer,order.id,'CANCELLED');
+    await db.query("UPDATE orders SET created_at=now()-interval '8 minutes' WHERE id=$1",[order.id]);
+    await db.query("UPDATE order_events SET occurred_at=now()-interval '7 minutes' WHERE order_id=$1 AND status='ACCEPTED'",[order.id]);
+    assert.equal((await read()).reason,restaurant===shop?'PREPARATION_OVERRUN':'ON_TRACK');
+    await http.status(restaurant,order.id,'CANCELLED');
   }
+});
+
+test('worker readiness is independent of API health and follows the dashboard heartbeat',async()=>{
+  const admin=await adminActor();
+  const {customers:[customer],restaurants:[shop]}=await actors(0);
+  const order=await ready(customer,shop);
+  async function check(up:boolean){
+    assert.equal((await app.inject('/healthz')).statusCode,200);
+    const response=await app.inject('/healthz/worker');
+    assert.equal(response.headers['cache-control'],'no-store');
+    assert.equal(response.statusCode,up?200:503);
+    if(up) assert.deepEqual(response.json(),{ok:true});
+    else {
+      assert.equal(response.json().error.code,'WORKER_UNAVAILABLE');
+      assert.ok(response.json().error.request_id);
+    }
+    const view=await http.send<{stats:{worker_up:number}}>('GET','/api/admin/operations',admin.token);
+    assert.equal(view.stats.worker_up,Number(up));
+  }
+  await db.query('DELETE FROM dispatch_health');
+  await check(false);
+  await recoverOffline(db);
+  await check(true);
+  await db.query("UPDATE dispatch_health SET last_sweep=now()-interval '20 seconds'");
+  await check(false);
+  await recoverOffline(db);
+  await check(true);
+  await http.status(shop,order.id,'CANCELLED');
 });
 
 test('dashboard and metrics require admin for data, expose bounded labels and count actual provider tokens',async () => {

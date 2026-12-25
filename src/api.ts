@@ -1,6 +1,6 @@
 import { readFile } from 'node:fs/promises';
 import { databaseAdmission } from './admission.js';
-import { operations } from './operations.js';
+import { operations, workerReady } from './operations.js';
 import { monitoring } from './metrics.js';
 import { predictions } from './delay.js';
 import Fastify from 'fastify';
@@ -87,9 +87,29 @@ export async function registerApi(app: FastifyInstance, db: Pool, config: ApiCon
     onError:err => app.log.error({ err },'Tracking poll failed') });
   app.addHook('preClose',async () => tracking.close());
 
-  app.get('/healthz',{ schema:{ summary:'Database readiness' } }, async () => {
+  app.get('/healthz',{ schema:{ summary:'Database and migration readiness',
+    response:{ 200:object({ ok:{ type:'boolean' } }) }
+  } }, async (_request,reply) => {
+    reply.header('Cache-Control','no-store');
     const result = await db.query('SELECT 1 FROM schema_migrations WHERE version=3');
     if (!result.rowCount) throw new ApiError(503,'MIGRATION_REQUIRED','Run the latest database migration');
+    return { ok:true };
+  });
+
+  app.get('/healthz/worker',{ schema:{
+    summary:'Dispatch worker readiness',
+    description:'At least one worker must have completed a sweep within the last 20 seconds.',
+    response:{
+      200:object({ ok:{ type:'boolean' } }),
+      503:object({ error:object({ code:text(1,64),message:text(1,256),request_id:text(1,256) }) })
+    }
+  } }, async (request,reply) => {
+    reply.header('Cache-Control','no-store');
+    const ready = await workerReady(db).catch(err=>{
+      request.log.warn({err},'Could not read dispatch heartbeat');
+      return false;
+    });
+    if (!ready) throw new ApiError(503,'WORKER_UNAVAILABLE','No recent dispatch worker heartbeat');
     return { ok:true };
   });
 

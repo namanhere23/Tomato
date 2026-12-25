@@ -62,6 +62,17 @@ The customer may cancel while PLACED. The owning restaurant or admin may cancel 
 
 Run `pnpm install --frozen-lockfile`, `pnpm build` and `pnpm migrate` before starting the new API and worker. The [operations migration](migrations/003_operations.sql) is additive. It uses the existing database. When upgrading an existing deployment, run the new image's `migrate` command once with the application's database URL before switching traffic. For a Northflank job using the default Docker entrypoint, the command argument is just `migrate`. The equivalent command in a shell inside the new image is `node dist/src/main.js migrate`. Check `/healthz` for readiness.
 
+### Readiness checks
+
+Both probes are public on the API service. A healthy response is HTTP 200 with `{"ok":true}`.
+
+| Probe | What it checks | When to use it |
+| --- | --- | --- |
+| `GET /healthz` | Database access and the required schema version | API readiness |
+| `GET /healthz/worker` | At least one worker completed a recovery sweep in the last 20 seconds | Dispatch monitoring and deployment checks |
+
+The worker normally records a heartbeat every five seconds. A missing, unreadable or stale heartbeat returns HTTP 503 with error code `WORKER_UNAVAILABLE`. Check the worker logs and its database connection. The API can continue serving orders while dispatch recovers. The worker probe reports the shared fleet heartbeat, so also monitor queue age and individual replicas.
+
 ### Dashboard access
 
 1. Run `node dist/src/main.js admin-token` in the API container shell. For local use, run `node --env-file=.env dist/src/main.js admin-token`. The command creates an admin actor and prints a 12-hour bearer token. Keep it private.
@@ -80,7 +91,8 @@ Scrape `/metrics` with an admin bearer token. Rotate the token before expiry and
 
 - **Before pickup** a rider becomes offline at 60 seconds. After another `REASSIGN_GRACE_SECONDS` (default 30), a worker archives the old acceptance, releases the slot and queues another offer. The original rider loses order access. The next attempt skips that rider.
 - **After pickup** the worker keeps the assignment and opens a contact alert. The alert closes on a fresh ping or completed delivery. Workers scan in batches every five seconds. Alerts are visible inside the dashboard.
-- **Delay forecasts** compare elapsed and projected total time to `DELIVERY_TARGET_MINUTES` (default 30). The model uses recent restaurant trips with similar delivery distances, current dispatch wait and live route ETA. With fewer than five comparable trips it uses documented defaults. Stale tracking yields an unknown numeric delay. The target is an internal estimate. Support receives the forecast as grounded facts. Dashboard polling never calls Muse.
+- **Delay forecasts** measure the full delivery target from placement. A paid PLACED order reports `RESTAURANT_CONFIRMATION_PENDING`. Kitchen time starts at the restaurant's ACCEPTED event. The model uses recent trips of similar distance, dispatch wait and live route ETA. With fewer than five comparable trips it uses documented defaults. Stale tracking yields an unknown numeric delay. The target is configurable with `DELIVERY_TARGET_MINUTES` (default 30). Dashboard polling never calls Muse.
+- **Support** handles progress and delay questions together. If the provider is unavailable and the question is ambiguous, the API includes both current progress and the explanation supported by order data.
 - **GPS checks** accept the existing `{lat,lng}` payload plus an optional ISO `observed_at` timestamp. Invalid coordinates return 400. Old, duplicate, out-of-order or excessively future-dated samples cannot refresh presence. A successful response with `stored:false` means the sample was ignored. Large jumps and high speed are advisory flags, retained for review without suspending the rider. The first measured point initializes the movement baseline.
 
 ## Dispatch bonuses
@@ -90,6 +102,8 @@ Apply migration 003 before enabling the new operations features. Deploy the API 
 ### Shared delivery routes
 
 The worker can reserve a second slot before pickup when both orders share a restaurant and the extra distance fits the current limits. It keeps the nearest eligible rider first. A rider with capacity one always gets a solo route. Routes have at most two concurrent orders even if the rider has a higher carrying capacity.
+
+Accept both offers before marking either order PICKED_UP. Pickup withdraws outstanding offers for that rider and makes those orders immediately eligible for redispatch. Accepting a withdrawn offer returns HTTP 409 with `OFFER_UNAVAILABLE`. Both stops remain on the route if the rider already accepted both offers.
 
 Call `GET /api/riders/:id/route` with that rider's bearer token. An accepted pair returns `batched: true` with a single pickup and two dropoffs in recommended order. Pickup stops include the remaining order IDs. Dropoffs contain one order ID each. The itinerary updates as orders leave the route. Customer SSE and support account for the earlier drop without disclosing the other order or its destination.
 
@@ -147,7 +161,7 @@ For a deployed evaluation environment, run `pnpm build` and then use the followi
 TOMATO_BASE_URL=https://your-api.example PAYMENT_WEBHOOK_SECRET=whsec_aiopen_r2_test pnpm simulate --orders 300 --riders 100 --seconds 120
 ```
 
-The 120-second scenario spreads 300 orders over the first 100 seconds. Payment and the initial PLACED tracking snapshot run concurrently. Both must succeed before restaurant acceptance. Each rider sends a location every five seconds. While orders await assignment, 100 riders stagger offer checks at 1.25-second intervals per rider, including request time. Larger fleets slow the cadence to target at most 80 polls per second in aggregate. After pickup, riders check for an outstanding second offer and pause empty polls until delivery. HTTPS hosts supporting HTTP/2 use separate connections for order updates, offer polls, location writes and tracking. Local runs use separate API and worker database pools as in the two-service deployment.
+The 120-second scenario spreads 300 orders over the first 100 seconds. Payment and the initial PLACED tracking snapshot run concurrently. Both must succeed before restaurant acceptance. Each rider sends a location every five seconds. While orders await assignment, 100 riders stagger offer checks at 1.25-second intervals per rider, including request time. Larger fleets slow the cadence to target at most 80 polls per second in aggregate. Riders finish accepting the current batch before pickup and pause offer polling until delivery. HTTPS hosts supporting HTTP/2 use separate connections for order updates, offer polls, location writes and tracking. Local runs use separate API and worker database pools as in the two-service deployment.
 
 Each delivery waits 11 seconds after pickup confirmation. Only successful delivery responses received by the deadline count. The simulator prints progress every 15 seconds and reports the last pickup and delivery times relative to the scenario start. Client-side READY timings start when the restaurant sends the request and include network time. The additional local database audit measures from the stored READY timestamp. Tracking checks may finish after the delivery deadline.
 
@@ -167,7 +181,7 @@ Build the root Dockerfile from the same Git commit for both services in one proj
 
 1. For a new database, run the migration job before enabling traffic. Generate a random JWT secret with `openssl rand -hex 32`. A change to this secret invalidates existing bearer tokens.
 2. Only on the isolated evaluator service, set `ENABLE_EVAL_HOOKS=true` and use the designated test signing secret from the API walkthrough. Keep administrator credentials and `TEST_DATABASE_URL` out of runtime variables.
-3. Check `/healthz` for migration readiness, then verify the worker heartbeat on the dashboard. A healthy API can still have a stopped worker.
+3. Check `/healthz` for migration readiness and `/healthz/worker` for a recent heartbeat. The manual deployment workflow checks both before creating any orders.
 4. Keep `DB_POOL_MAX` within the database connection budget across all processes. Each API and worker process defaults to eight connections. Leave headroom for migrations and operations. The API bounds concurrent database work and queues up to 256 waiting requests for up to eight seconds. Excess requests receive `503 DB_BUSY` with `Retry-After`. Polls share one outstanding read per API process in 35 ms windows. SSE releases its admission slot after the initial snapshot. Support can wait for Meta outside the admission queue.
 
 ## Clean up abandoned simulations

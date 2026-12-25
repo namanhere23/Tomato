@@ -137,16 +137,15 @@ async function scenario(base:string, db?:Pool, transport?:ClientTransport) {
         await pause(offerInterval);
         continue;
       }
-      const pollStarted = performance.now();
-      const { offers } = await api.offers(rider);
-      const ownOffers = offers.filter(offer => readyStarted.has(offer.order_id));
-      // Check for a second offer reserved before pickup. Once none remains, this
-      // rider can't take a new pickup until delivery. GPS continues independently.
-      if (!ownOffers.length && inTransit.size) {
+      if (inTransit.size) {
         await Promise.race(inTransit);
         continue;
       }
-      await Promise.all(ownOffers.map(async offer => {
+      const pollStarted = performance.now();
+      const { offers } = await api.offers(rider);
+      const ownOffers = offers.filter(offer => readyStarted.has(offer.order_id));
+      // Finish accepting the batch before the first pickup closes pending offers.
+      const accepted = await Promise.all(ownOffers.map(async offer => {
         const result = await api.accept(rider,offer).catch(error => {
           if (error instanceof HttpFailure && error.status === 409 && error.data.error?.code === 'OFFER_EXPIRED') {
             expiredOffers++;
@@ -161,6 +160,11 @@ async function scenario(base:string, db?:Pool, transport?:ClientTransport) {
         assignments.set(offer.order_id,rider.id);
         const readyAt = readyStarted.get(offer.order_id)!;
         readyToAcceptMs.push(performance.now()-readyAt);
+        return { offer,readyAt };
+      }));
+      await Promise.all(accepted.map(async reservation => {
+        if (!reservation) return;
+        const { offer,readyAt } = reservation;
         await api.status(rider,offer.order_id,'PICKED_UP');
         unfinished.delete(offer.order_id);
         const pickedUp = performance.now();

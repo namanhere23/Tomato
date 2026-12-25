@@ -13,6 +13,17 @@ export type SupportOpts = {
 type Intent = 'where' | 'late' | 'both';
 type TrackingRow = Awaited<ReturnType<typeof readTracking>>[number];
 
+// Keep both parts of a compound question, even when the model picks only one.
+// If intent is unclear, include the grounded explanation alongside progress.
+function answerIntent(question:string, selected?:Intent):Intent {
+  const progress = /\b(where|status|location|track(?:ing)?|eta|when|progress)\b/i.test(question);
+  const delay = /\b(why|late|delay(?:ed|s)?|overdue|wait(?:ing)?|stuck|long|forever|hold(?:ing)? up|behind schedule)\b/i.test(question);
+  if (selected === 'both' || (progress && delay)) return 'both';
+  if (delay) return selected === 'where' ? 'both' : 'late';
+  if (progress) return selected === 'late' ? 'both' : 'where';
+  return selected ?? 'both';
+}
+
 function delayReason(row: TrackingRow):keyof typeof explanations {
   if (row.status === 'PLACED') {
     return row.payment_status === 'PENDING' ? 'PAYMENT_PENDING' : 'RESTAURANT_CONFIRMATION_PENDING';
@@ -113,8 +124,7 @@ export async function askSupport(db: Pool, actor: Actor, orderId: string, questi
   const lookup = () => getOrderFacts(db,order.id,options);
   const selected = await modelIntent(question,options,lookup);
   options.onDecision?.(selected!==undefined);
-  const intent:Intent = selected
-    ?? (/\b(late|delay|delayed|long)\b/i.test(question) ? 'late' : 'where');
+  const intent = answerIntent(question,selected);
   // The order may advance while the model is choosing a template.
   const { value,reason,facts,forecast } = await lookup();
   const labels = { PLACED:'placed', ACCEPTED:'accepted by the restaurant', READY:'ready for pickup',

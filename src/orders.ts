@@ -3,6 +3,7 @@ import type { Pool, PoolClient } from 'pg';
 import type { Point } from './actors.js';
 import { transaction } from './db.js';
 import { conflict, forbidden, invalid, missing, type Actor } from './http.js';
+import { lockRiderRoute, withdrawPendingOffers } from './routing.js';
 
 export type Status = 'PLACED' | 'ACCEPTED' | 'READY' | 'PICKED_UP' | 'DELIVERED' | 'CANCELLED';
 export const statuses: Status[] = ['PLACED','ACCEPTED','READY','PICKED_UP','DELIVERED','CANCELLED'];
@@ -109,6 +110,10 @@ export async function changeStatusInTransaction(client:PoolClient, id:string, ac
     throw conflict('PAYMENT_REQUIRED', 'Payment must succeed before accepting the order');
   }
   if (target === 'READY') await client.query('INSERT INTO dispatch_jobs(order_id) VALUES ($1)', [id]);
+  if (target === 'PICKED_UP') {
+    await lockRiderRoute(client,actor.sub);
+    await withdrawPendingOffers(client,actor.sub);
+  }
 
   if (target === 'CANCELLED' || target === 'DELIVERED') {
     await client.query('DELETE FROM dispatch_jobs WHERE order_id=$1', [id]);

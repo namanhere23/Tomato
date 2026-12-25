@@ -19,7 +19,7 @@ An order starts as PLACED. A verified payment marks it paid and allows the resta
 
 ## How dispatch prevents double assignment
 
-The READY transition and its queue row commit together. A worker claims due jobs in short transactions with `FOR UPDATE SKIP LOCKED`. A ten-second lease and a unique lease token let another worker recover an abandoned job while fencing out a stale claimant. The processing and acceptance paths acquire locks in order → dispatch job → rider slot order where applicable.
+The READY transition and its queue row commit together. A worker claims due jobs in short transactions with `FOR UPDATE SKIP LOCKED`. A ten-second lease and a unique lease token let another worker recover an abandoned job while fencing out a stale claimant. Workers lock the order and job, then skip locked rider guards during selection. Acceptance and pickup lock their order and the rider's first slot before locking pending jobs. This lets pickup withdraw a companion without waiting on another order lock.
 
 The worker selects the nearest eligible rider within the configured pickup radius using PostGIS distance, location freshness and available slots. An offer reserves a provisioned slot immediately. The database permits one live offer per order and one live offer per slot. A separate assignment row has the order ID as its primary key. Acceptance confirms the offer and inserts that assignment in the same transaction. Delivery and cancellation release the slot. These constraints apply across every worker and API instance. See the [dispatch implementation](src/dispatch.ts) and [database constraints](migrations/001_initial.sql).
 
@@ -30,6 +30,8 @@ The worker selects the nearest eligible rider within the configured pickup radiu
 The first order must still be READY at second reservation. For a shared restaurant P and drops A and B, the shorter trip has length `min(PA, PB) + AB`. The detour over the longer solo trip is that length minus `max(PA, PB)`. PostGIS uses spherical distances, so the route is an estimate. Distance to pickup ranks eligible riders first. An existing compatible order wins equal-distance ties, then rider ID. There is no waiting period to fill a batch.
 
 Workers lock the rider's first slot as a common guard even for a second reservation. Under READ COMMITTED the insertion statement rechecks the set of live offers and the companion's state after acquiring the guard. If the set changed, the worker releases the lease and retries. Delivery, cancellation and expiry remove live offers as before. The current route is derived from accepted offers, so no separate route record can drift from the assignments. The route is advisory and riders can still complete either order first.
+
+Pickup withdraws still-pending offers and resets the corresponding jobs' deadlines and leases within the same transaction. Previously tried riders stay in the exclusion list. If acceptance wins the guard first, the accepted batch remains intact. Otherwise a late acceptance sees the withdrawal. Acceptance also checks for any accepted order already in transit or from a different restaurant before admitting another stop.
 
 The rider route and tracking query both order drops by distance from pickup, breaking ties by order ID. The pickup allowance applies until both orders are collected. The second ETA includes travel via the first destination and 45 seconds for that handoff. When the other order closes the next snapshot returns to the direct ETA.
 
@@ -62,6 +64,8 @@ The webhook verifies the timestamp and an HMAC signature over the exact raw body
 The support endpoint checks customer ownership before contacting the model. The server binds the authorized order ID to a zero-argument `get_order_facts` tool. It sends the status, dispatch evidence, delay classification and ETA back under the model's call ID. The model selects a progress update, delay explanation or both. The API reloads the order after the model responds, renders the selected template from fresh facts and records the classification in `support_checks`. Invalid arguments, a provider failure or unrecognized output trigger local template selection.
 
 ## Delay estimator
+
+The delivery clock starts at placement. The kitchen clock starts at the restaurant's ACCEPTED event from `order_events`. Historical samples measure the interval from that event until READY. Trips without a valid acceptance event are excluded. Rider acceptance starts a separate travel clock.
 
 For each restaurant the forecast reads up to 100 completed trips from the last 30 days. It selects the 15 closest by pickup-to-drop distance and estimates the median preparation, dispatch and delivery durations separately. Below five samples it uses 12 minutes for preparation, one minute for dispatch and estimated travel plus a one-minute pickup allowance. Live route ETA replaces the remaining estimate after assignment. The 30-minute default target is configurable. No numeric forecast is returned for closed orders or stale riders.
 

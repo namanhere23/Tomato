@@ -4,7 +4,7 @@ import type { Pool } from 'pg';
 import { transaction } from './db.js';
 import { busy, conflict, missing } from './http.js';
 import { lockOrder } from './orders.js';
-import { chooseRider } from './routing.js';
+import { chooseRider, lockRiderRoute, withdrawPendingOffers } from './routing.js';
 import { recoverOffline } from './recovery.js';
 
 type Job = { order_id: string; lease_token: string; tried_riders: string[]; misses: number };
@@ -53,12 +53,13 @@ export function offerInbox(db:Pool) {
 }
 
 export async function acceptOffer(db: Pool, rider: string, offerId: string) {
-  return transaction(db, async client => {
+  const result = await transaction(db, async client => {
     const { rows: [offer] } = await client.query(
-      'SELECT order_id,slot FROM offers WHERE id=$1 AND rider_id=$2', [offerId,rider]
+      'SELECT order_id FROM offers WHERE id=$1 AND rider_id=$2', [offerId,rider]
     );
     if (!offer) throw missing();
     const order = await lockOrder(client,offer.order_id);
+    await lockRiderRoute(client,rider);
     await client.query('SELECT 1 FROM dispatch_jobs WHERE order_id=$1 FOR UPDATE', [order.id]);
     const accepted = await client.query(
       'SELECT 1 FROM assignments WHERE order_id=$1 AND offer_id=$2', [order.id,offerId]
@@ -66,9 +67,12 @@ export async function acceptOffer(db: Pool, rider: string, offerId: string) {
     const response = { order_id: order.id, offer_id: offerId, rider_id: rider };
     if (accepted.rowCount) return response;
 
-    await client.query('SELECT 1 FROM rider_slots WHERE rider_id=$1 AND slot=$2 FOR UPDATE', [rider,offer.slot]);
     const { rows: [current] } = await client.query(
-      'SELECT state,expires_at <= clock_timestamp() AS expired FROM offers WHERE id=$1', [offerId]
+      `SELECT state,expires_at <= clock_timestamp() AS expired,
+         EXISTS (SELECT FROM offers f JOIN orders o ON o.id=f.order_id
+                 WHERE f.rider_id=$2 AND f.state='ACCEPTED'
+                   AND (o.status<>'READY' OR o.restaurant_id<>$3)) AS incompatible
+       FROM offers WHERE id=$1`, [offerId,rider,order.restaurant_id]
     );
     if (current.state === 'EXPIRED' || (current.state === 'PENDING' && current.expired)) {
       throw conflict('OFFER_EXPIRED','This offer has expired');
@@ -76,19 +80,27 @@ export async function acceptOffer(db: Pool, rider: string, offerId: string) {
     if (order.status !== 'READY' || current.state !== 'PENDING') {
       throw conflict('OFFER_UNAVAILABLE','This offer is no longer available');
     }
+    if (current.incompatible) {
+      // Also retire pending offers left by a pickup on an older API instance.
+      await withdrawPendingOffers(client,rider);
+      return null;
+    }
     const online = await client.query(
       "SELECT 1 FROM rider_locations WHERE rider_id=$1 AND received_at > clock_timestamp()-interval '60 seconds'", [rider]
     );
     if (!online.rowCount) throw conflict('RIDER_OFFLINE','Send a fresh location ping before accepting');
 
     const claimed = await client.query(
-      "UPDATE offers SET state='ACCEPTED' WHERE id=$1 AND expires_at > clock_timestamp()", [offerId]
+      "UPDATE offers SET state='ACCEPTED' WHERE id=$1 AND state='PENDING' AND expires_at > clock_timestamp()", [offerId]
     );
     if (!claimed.rowCount) throw conflict('OFFER_EXPIRED','This offer has expired');
     await client.query('INSERT INTO assignments(order_id,offer_id,rider_id) VALUES ($1,$2,$3)', [order.id,offerId,rider]);
     await client.query('DELETE FROM dispatch_jobs WHERE order_id=$1', [order.id]);
     return response;
   });
+  // Commit the withdrawal and immediate retry before returning the conflict.
+  if (!result) throw conflict('OFFER_UNAVAILABLE','This offer is no longer available');
+  return result;
 }
 
 export async function claimJobs(db: Pool, batch: number, radius = 5000) {
