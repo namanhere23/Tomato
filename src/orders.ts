@@ -17,7 +17,9 @@ export type CreateOrder = {
 
 export function orderJson(order: Order) {
   const { id, status, total, payment_status, restaurant_id, rider_id, updated_at } = order;
-  return { id, status, total, payment_status, restaurant_id, rider_id: rider_id ?? null, updated_at };
+  // Keep the internal assignment for history and authorized delivery retries.
+  const active = status === 'READY' || status === 'PICKED_UP';
+  return { id, status, total, payment_status, restaurant_id, rider_id: active ? rider_id ?? null : null, updated_at };
 }
 export function canSeeOrder(order: Order, actor: Actor) {
   return actor.role === 'admin' || (actor.role === 'customer' && actor.sub === order.customer_id)

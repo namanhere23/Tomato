@@ -10,20 +10,25 @@ type Selection = { run?:string; restaurant?:string; customer?:string; apply?:boo
 // idempotency record and generated destination. Require an hour of inactivity.
 const eligible = `
   SELECT o.id,o.restaurant_id,o.customer_id,
-    CASE WHEN q.key LIKE 'tomato-sim:%' THEN split_part(q.key,':',2) END AS run
+    CASE WHEN q.key ~ '^tomato-sim(-burst)?:' THEN split_part(q.key,':',2) END AS run
   FROM orders o JOIN actors r ON r.id=o.restaurant_id
   JOIN order_requests q ON q.customer_id=o.customer_id AND q.response->>'id'=o.id::text
   WHERE o.status IN ('PLACED','ACCEPTED','READY')
     AND o.updated_at<statement_timestamp()-interval '1 hour'
     AND o.items='[{"sku":"eval-meal","quantity":1}]'::jsonb AND o.total=1200
-    AND abs(ST_X(o.delivery::geometry)-ST_X(r.pickup::geometry)-0.01)<0.0000001
-    AND abs(ST_Y(o.delivery::geometry)-ST_Y(r.pickup::geometry)-0.01)<0.0000001
+    AND CASE WHEN q.key ~ '^tomato-sim-burst:[a-f0-9-]{36}:[0-9]{1,3}$' THEN
+      abs(ST_X(o.delivery::geometry)-ST_X(r.pickup::geometry)-0.014*sin(2.4*split_part(q.key,':',3)::int))<0.0000001
+      AND abs(ST_Y(o.delivery::geometry)-ST_Y(r.pickup::geometry)-0.014*cos(2.4*split_part(q.key,':',3)::int))<0.0000001
+    ELSE
+      abs(ST_X(o.delivery::geometry)-ST_X(r.pickup::geometry)-0.01)<0.0000001
+      AND abs(ST_Y(o.delivery::geometry)-ST_Y(r.pickup::geometry)-0.01)<0.0000001
+      AND (q.key ~ '^tomato-sim:[a-f0-9-]{36}:[0-9]+$' OR
+          (q.key ~ '^[a-f0-9-]{36}$' AND o.status='READY'
+           AND EXISTS (SELECT FROM dispatch_jobs j WHERE j.order_id=o.id AND j.misses>=3)))
+    END
     AND NOT EXISTS (SELECT FROM assignments a WHERE a.order_id=o.id)
     AND NOT EXISTS (SELECT FROM offers f WHERE f.order_id=o.id AND f.state IN ('PENDING','ACCEPTED'))
-    AND NOT EXISTS (SELECT FROM dispatch_jobs j WHERE j.order_id=o.id AND j.lease_until>statement_timestamp())
-    AND (q.key ~ '^tomato-sim:[a-f0-9-]{36}:[0-9]+$' OR
-        (q.key ~ '^[a-f0-9-]{36}$' AND o.status='READY'
-         AND EXISTS (SELECT FROM dispatch_jobs j WHERE j.order_id=o.id AND j.misses>=3)))`;
+    AND NOT EXISTS (SELECT FROM dispatch_jobs j WHERE j.order_id=o.id AND j.lease_until>statement_timestamp())`;
 
 export async function cleanup(db:Pool,selection:Selection) {
   const { run,restaurant,customer,apply }=selection;

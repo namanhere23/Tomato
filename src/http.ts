@@ -55,13 +55,13 @@ function authenticate(key: Uint8Array, issuer: string, audience: string, allowed
 const roles: Role[] = ['customer', 'restaurant', 'rider', 'admin'];
 const uuidPattern = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i;
 export const uuid = { type: 'string', pattern: uuidPattern.source.replace(/a-f/g, 'a-fA-F') } as const;
-export function object(properties: Record<string, unknown>, required = Object.keys(properties)) {
-  return { type: 'object', properties, required, additionalProperties: false };
+export function object<P extends Record<string,unknown>>(properties: P, required = Object.keys(properties)) {
+  return { type: 'object' as const, properties, required, additionalProperties: false };
 }
 export const idParam = object({ id: uuid });
 export const coordinates = object({
-  lat: { type: 'number', minimum: -90, maximum: 90 },
-  lng: { type: 'number', minimum: -180, maximum: 180 }
+  lat: { type: 'number' as const, minimum: -90, maximum: 90 },
+  lng: { type: 'number' as const, minimum: -180, maximum: 180 }
 });
 export const bearer = [{ bearerAuth: [] }];
 export const text = (minLength: number, maxLength: number) => ({ type: 'string', minLength, maxLength });

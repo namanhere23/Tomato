@@ -25,6 +25,11 @@ export function monitoring(app:FastifyInstance,db:Pool) {
     name:'tomato_http_request_duration_seconds',help:'HTTP duration including streaming time',
     labelNames:['method','route','status'] as const,buckets:[.01,.05,.1,.25,.5,1,2.5,5,10,30],registers
   });
+  const etaError = new Histogram({
+    name:'tomato_eta_absolute_error_seconds',
+    help:'Absolute error of the first fresh tracked ETA after pickup versus the recorded delivery time.',
+    labelNames:['route_type'] as const,buckets:[5,15,30,45,60,90,120,180,300,600,900,1800],registers
+  });
   const tokens = new Counter({ name:'tomato_ai_tokens_total',help:'Provider-reported token usage',registers });
   const decisions = new Counter({ name:'tomato_support_answers_total',help:'Answer selection method',
     labelNames:['source'] as const,registers });
@@ -40,6 +45,7 @@ export function monitoring(app:FastifyInstance,db:Pool) {
     }
   });
   return {
+    onEtaError:(route:'solo'|'batched',seconds:number)=>etaError.observe({route_type:route},seconds),
     onUsage:(count:number)=>tokens.inc(count),
     onDecision:(used:boolean)=>decisions.inc({source:used?'muse':'fallback'}),
     async scrape() {

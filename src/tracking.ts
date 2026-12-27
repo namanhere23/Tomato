@@ -49,7 +49,10 @@ export async function readTracking(db: Pool, ids: string[]) {
   return rows;
 }
 
-export function snapshot(row: TrackingRow, citySpeed = 7, roadFactor = 1.25) {
+type Position = Pick<TrackingRow,'id'|'status'|'rider_id'|'received_at'|'stale'|'lat'|'lng'|'pending'|
+  'to_pickup'|'delivery_leg'|'to_delivery'|'shared_pickup'|'first_leg'|'first_from_rider'|'between_drops'>;
+
+export function snapshot(row: Position, citySpeed = 7, roadFactor = 1.25) {
   const { id, status, rider_id, received_at } = row;
   const terminal = status === 'DELIVERED' || status === 'CANCELLED';
   const stale = Boolean(!terminal && rider_id && row.stale);
@@ -79,12 +82,21 @@ type Stream = {
   remove: () => void;
 };
 
-export function trackingGateway(db: Pool, opts: { interval: number; speed: number; roadFactor: number; onError: (e: unknown) => void }) {
+type Estimate = { route:'solo'|'batched'; arrival:number };
+
+export function trackingGateway(db: Pool, opts: {
+  interval:number; speed:number; roadFactor:number; onError:(e:unknown)=>void;
+  onEtaError:(route:Estimate['route'],seconds:number)=>void;
+}) {
   const watched = new Map<string, Set<Stream>>();
+  // One baseline per continuously watched order on this gateway. Never retain GPS
+  // history or let additional subscribers or later estimates skew the sample.
+  const estimates = new Map<string,Estimate>();
   let busy = false;
   let heartbeat = 0;
 
-  function emit(connection: Stream, value: ReturnType<typeof snapshot>, transitions: Transition[]) {
+  function emit(connection: Stream, value: ReturnType<typeof snapshot>, row:TrackingRow) {
+    const { transitions,as_of:now } = row;
     const fingerprint = JSON.stringify(value);
     if (connection.last === fingerprint) return;
     // Legal transitions never revisit a status. Replay intervening commits without
@@ -98,9 +110,22 @@ export function trackingGateway(db: Pool, opts: { interval: number; speed: numbe
       connection.lastStatus = value.status;
     }
     connection.last = fingerprint;
-    const now = new Date();
+    // Compare against the delivery event, not the next poll. Both timestamps
+    // come from PostgreSQL, so API host clock skew does not affect the error.
+    const etaAt = value.eta_seconds === null ? null : new Date(now.getTime()+value.eta_seconds*1000);
+    if (row.status==='PICKED_UP' && !row.shared_pickup && etaAt && !estimates.has(row.id)) {
+      estimates.set(row.id,{route:row.shared_pickup===null ? 'solo' : 'batched',arrival:etaAt.getTime()});
+    }
+    if (row.status==='DELIVERED') {
+      const estimate = estimates.get(row.id);
+      const delivered = transitions.find(event=>event.status==='DELIVERED');
+      estimates.delete(row.id);
+      if (estimate && delivered) {
+        opts.onEtaError(estimate.route,Math.abs(estimate.arrival-Date.parse(delivered.occurred_at))/1000);
+      }
+    }
     const body = JSON.stringify({
-      ...value, as_of: now, eta_at: value.eta_seconds === null ? null : new Date(now.getTime() + value.eta_seconds*1000),
+      ...value, as_of: now, eta_at:etaAt,
       location_age_seconds: value.location ? Math.max(0, Math.floor((now.getTime()-value.location.received_at.getTime())/1000)) : null
     });
     connection.body.write(`event: tracking\ndata: ${body}\n\n`);
@@ -124,7 +149,7 @@ export function trackingGateway(db: Pool, opts: { interval: number; speed: numbe
           if (body.writableEnded || body.destroyed) continue;
           if (connection.actor.exp*1000 <= now || body.readableLength + body.writableLength > 65536) connection.remove();
           else {
-            emit(connection,value,row.transitions);
+            emit(connection,value,row);
             if (sendHeartbeat && !body.writableEnded) body.write(': heartbeat\n\n');
           }
         }
@@ -145,12 +170,15 @@ export function trackingGateway(db: Pool, opts: { interval: number; speed: numbe
       const body = new PassThrough();
       const connection: Stream = { body, actor, last:'', lastStatus:row.status, remove() {
         streams.delete(connection);
-        if (!streams.size && watched.get(id) === streams) watched.delete(id);
+        if (!streams.size && watched.get(id) === streams) {
+          watched.delete(id);
+          estimates.delete(id);
+        }
         if (!body.writableEnded && !body.destroyed) body.end();
       } };
       streams.add(connection);
       body.once('close',connection.remove);
-      emit(connection,snapshot(row,opts.speed,opts.roadFactor),row.transitions);
+      emit(connection,snapshot(row,opts.speed,opts.roadFactor),row);
       return reply.headers({
         'Content-Type':'text/event-stream; charset=utf-8', 'Cache-Control':'no-cache, no-transform',
         'X-Accel-Buffering':'no'
