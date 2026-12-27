@@ -1,6 +1,6 @@
 # Tomato Live
 
-Tomato Live is a Fastify API and an asynchronous dispatch worker backed by PostgreSQL with PostGIS. OpenAPI is served at `/docs/` and `/docs/json`.
+Tomato Live is a Fastify API and an asynchronous dispatch worker backed by PostgreSQL with PostGIS. OpenAPI is served at `/docs/` and `/docs/json`. The generated contract includes success and error responses, Prometheus text output and the JSON shapes of the two SSE events.
 
 **Northflank evaluation service** · [Swagger UI](https://p01--tomato-live--pmc89h795z7b.code.run/docs/) · [OpenAPI JSON](https://p01--tomato-live--pmc89h795z7b.code.run/docs/json) · [Readiness](https://p01--tomato-live--pmc89h795z7b.code.run/healthz) · [Admin dashboard](https://p01--tomato-live--pmc89h795z7b.code.run/dashboard)
 
@@ -34,7 +34,7 @@ Start `pnpm worker` in a second terminal. To use containers for the entire stack
    ```
 
    The response includes `id`, `status`, and `total`. The fixture menu price is 1200 minor currency units. An exact replay of a successful create returns the original snapshot. Read the current state with `GET /api/orders/:id`.
-3. Send `POST /api/payments/webhook` with the event below. Set `X-Signature: t=<unix seconds>,v1=<hex>` where the hex value is HMAC-SHA256 over the timestamp, one period, and the exact raw JSON bytes, using the configured webhook secret. The simulator includes a mock payment sender. The same provider event or a second payment for the same order returns `409 PAYMENT_REPLAY`.
+3. Send `POST /api/payments/webhook` with the event below. Set `X-Signature: t=<unix seconds>,v1=<hex>` where the hex value is HMAC-SHA256 over the timestamp, one period, and the exact raw JSON bytes, using the configured webhook secret. Send UTF-8 JSON with `Content-Type: application/json`. The parser authenticates the bytes first. Unsigned or incorrectly signed events return 401. Validly signed events with unknown fields at either level, a blank ID or a non-integer amount return 400 without reserving the event ID. The simulator includes a mock payment sender. The same provider event or a second payment for the same order returns `409 PAYMENT_REPLAY`.
 
    ```json
    {"id":"evt-123","type":"payment.succeeded","data":{"order_id":"ORDER_UUID","amount":1200}}
@@ -55,6 +55,18 @@ To verify the real provider, run the following against your isolated API after b
 ```sh
 TOMATO_BASE_URL=https://your-api.example node dist/scripts/check-support.js
 ```
+
+### Offer retries and closed orders
+
+| Situation when the server acquires the lock | Result |
+| --- | --- |
+| First acceptance of a live offer | 200 with `order_id`, `offer_id` and `rider_id` |
+| Retry for that active assignment, even after the initial 30 seconds | Same 200 result in READY or PICKED_UP |
+| First acceptance after the deadline | 409 `OFFER_EXPIRED` |
+| Reassigned, withdrawn, cancelled or completed offer | 409 `OFFER_UNAVAILABLE` |
+| Stale rider with a pending, unexpired offer | 409 `RIDER_OFFLINE` |
+
+The public `rider_id` represents the current assignment. It is null before assignment and after closure on order reads, status responses and tracking. A retry of the final status change still returns the closed order to the authorized actor.
 
 The customer may cancel while PLACED. The owning restaurant or admin may cancel before pickup. Paid cancellations create a mock refund record and invalidate the live offer or close the assignment. API errors share the shape `{"error":{"code":"...","message":"...","request_id":"..."}}`.
 
@@ -86,6 +98,18 @@ The worker normally records a heartbeat every five seconds. A missing, unreadabl
 | `GET /api/orders/:id/delay` | Same permissions as order details | Risk, target, estimated delay, reason, suggested action and history sample count |
 
 Scrape `/metrics` with an admin bearer token. Rotate the token before expiry and keep it out of source control. The registry uses route templates and omits rider and order IDs. HTTP durations include the lifetime of streaming requests. `tomato_ai_tokens_total` counts usage reported by Meta and `tomato_support_answers_total` distinguishes model and fallback selections. These counters reset on API restart. Database summaries include queue depth, online rider utilization, assignment success, mean and p95 assignment time, offer expiration ratio, disconnections and worker health. Ratios with no observations return NaN. A separate Prometheus server is optional.
+
+### Measuring ETA accuracy
+
+`tomato_eta_absolute_error_seconds` measures the absolute difference between the first fresh ETA observed after pickup and the recorded DELIVERED event. Paired orders wait until both pickups are complete. The gateway keeps one timestamp and route type per continuously tracked order. Duplicate clients on one gateway share the same measurement. The last disconnect discards the sample. Each API replica measures its own subscriptions. A rider marking delivery late also affects this metric.
+
+For a rolling p95 by route type, use the following PromQL query. Change `0.95` to `0.50` to estimate the median. Inspect `_count` before interpreting a low-volume series.
+
+```promql
+histogram_quantile(0.95, sum by (le, route_type) (rate(tomato_eta_absolute_error_seconds_bucket[1h])))
+```
+
+Separate evaluation traffic from real trips. The load simulator compresses delivery to 11 seconds. Its measurements describe throughput. The [timed replay tests](test/eta.test.ts) independently check arrival estimates on eight synthetic journeys that include grid turns, traffic stops, pickup waits, detours and two-drop handoffs. After building, run `node dist/test/eta.test.js` without a database. It reports median and p95 absolute error over five-second samples, plus worst departure error for solo and batched trips. The replay budgets of 60, 150 and 180 seconds respectively apply only to those fixtures. Field accuracy requires observations from real deliveries.
 
 ### Recovery, delay and GPS behavior
 
@@ -149,9 +173,10 @@ The script creates a rider, customer, restaurant and four paid test orders in a 
 pnpm test
 pnpm simulate --local
 pnpm simulate --local --orders 300 --riders 100 --seconds 120
+pnpm simulate --local --scenario burst --orders 300 --riders 100 --seconds 120
 ```
 
-Set `TEST_DATABASE_URL` to a disposable or development database with PostGIS and schema-creation permissions. The integration suite and local simulator create uniquely named schemas and remove them afterward. The simulator uses HTTP, two concurrent workers and signed payment events. It opens an SSE stream for every order and checks each status sequence, movement, ETA change and terminal event. It measures ping latency, movement delivery time and time from READY to both first offer and rider acceptance. The database audit checks assignment and payment counts, historical rider slot occupancy and an empty dispatch backlog. Orders arrive throughout the run and riders complete deliveries to recycle capacity.
+Set `TEST_DATABASE_URL` to a disposable or development database with PostGIS and schema-creation permissions. The integration suite and local simulator create uniquely named schemas and remove them afterward. The simulator uses HTTP, two concurrent workers and signed payment events. It opens an SSE stream for every order and checks each status sequence, movement, ETA change and terminal event. It measures ping latency, movement delivery time and time from READY to both first offer and rider acceptance. The database audit checks assignment and payment counts, historical rider slot occupancy, overlapping offer intervals per order, outstanding reservations and the dispatch backlog. It verifies the number of distinct restaurants, customers and destinations. A failed local run also prints pool and queue diagnostics. Orders arrive throughout the run and riders complete deliveries to recycle capacity.
 
 The simulator defaults to 200 orders and 100 riders. Omitting `--local` exercises an existing evaluator deployment through its HTTP API. Set `TOMATO_BASE_URL` in that mode. The direct database audit runs in local mode.
 
@@ -161,7 +186,9 @@ For a deployed evaluation environment, run `pnpm build` and then use the followi
 TOMATO_BASE_URL=https://your-api.example PAYMENT_WEBHOOK_SECRET=whsec_aiopen_r2_test pnpm simulate --orders 300 --riders 100 --seconds 120
 ```
 
-The 120-second scenario spreads 300 orders over the first 100 seconds. Payment and the initial PLACED tracking snapshot run concurrently. Both must succeed before restaurant acceptance. Each rider sends a location every five seconds. While orders await assignment, 100 riders stagger offer checks at 1.25-second intervals per rider, including request time. Larger fleets slow the cadence to target at most 80 polls per second in aggregate. Riders finish accepting the current batch before pickup and pause offer polling until delivery. HTTPS hosts supporting HTTP/2 use separate connections for order updates, offer polls, location writes and tracking. Local runs use separate API and worker database pools as in the two-service deployment.
+CI runs two scenarios with 100 riders and 300 orders in 120 seconds. The default `standard` scenario spreads arrivals evenly over the first 100 seconds at one restaurant. The `burst` scenario sends 20 groups of 15 orders every five seconds, from second 0 through second 95. Five restaurants share a pickup area with 25 customers and 300 distinct destinations. Each order is tracked using its owner's token. The same mode is available on isolated deployments by adding `--scenario burst` to the remote command.
+
+Payment and the initial PLACED tracking snapshot run concurrently. Both must succeed before restaurant acceptance. Each rider sends a location every five seconds. While orders await assignment, 100 riders stagger offer checks at 1.25-second intervals per rider, including request time. Larger fleets slow the cadence to target at most 80 polls per second in aggregate. Riders finish accepting the current batch before pickup and pause offer polling until delivery. HTTPS hosts supporting HTTP/2 use separate connections for order updates, offer polls, location writes and tracking. Local runs use separate API and worker database pools as in the two-service deployment.
 
 Each delivery waits 11 seconds after pickup confirmation. Only successful delivery responses received by the deadline count. The simulator prints progress every 15 seconds and reports the last pickup and delivery times relative to the scenario start. Client-side READY timings start when the restaurant sends the request and include network time. The additional local database audit measures from the stored READY timestamp. Tracking checks may finish after the delivery deadline.
 
@@ -194,7 +221,7 @@ In the **evaluation API container shell**, preview candidates with the command b
 node dist/scripts/cleanup.js
 ```
 
-Review the run, customer, restaurant and count. Only matching fixture orders unchanged for at least an hour are eligible. Active worker leases, pending or accepted offers, assignments, picked-up orders and terminal orders are excluded. For a verified test run, preview the selection and then apply it.
+Review the run, customer, restaurant and count. Only matching fixture orders unchanged for at least an hour are eligible. Burst fixtures use a separate `tomato-sim-burst` key prefix. Cleanup verifies the destination against the index encoded in the key and groups results by run, customer and restaurant. Active worker leases, pending or accepted offers, assignments, picked-up orders and terminal orders are excluded. For a verified test run, preview the selection and then apply it.
 
 ```sh
 node dist/scripts/cleanup.js --run RUN_UUID
@@ -215,5 +242,5 @@ The tool refuses unscoped writes. It rechecks each order under lock and uses nor
 - READY and its queue entry commit together. The worker claims due rows using short leases and `SKIP LOCKED`. Stale lease tokens cannot commit work. An unanswered offer is expired by the queue and the next attempt skips riders already tried in that round.
 - Each pending or accepted offer reserves one provisioned slot. Database uniqueness protects the order, slot and current assignment even when multiple workers run. The accept transaction checks the deadline using the database clock after acquiring locks. An expired request returns `409 OFFER_EXPIRED` even before the expiry worker runs.
 - A ping updates one PostGIS location row. Riders are eligible only while their last ping is younger than 60 seconds. The SSE gateway reads active order snapshots in a batch and recomputes ETA from rider-to-pickup and pickup-to-destination distances, or the remaining delivery distance after pickup.
-- Deploy the image with separate `migrate`, `api`, and `worker` commands. Use HTTPS, a random `JWT_SECRET` of at least 32 characters and a managed PostgreSQL/PostGIS instance. Configure the proxy to stream SSE and allow idle connections through heartbeat intervals. Set the fixture flag and test webhook secret only on the evaluator deployment. The GitHub Actions workflow runs the integration suite and the 300-order simulator against PostGIS.
+- Deploy the image with separate `migrate`, `api`, and `worker` commands. Use HTTPS, a random `JWT_SECRET` of at least 32 characters and a managed PostgreSQL/PostGIS instance. Configure the proxy to stream SSE and allow idle connections through heartbeat intervals. Set the fixture flag and test webhook secret only on the evaluator deployment. The GitHub Actions workflow runs the integration suite and both 300-order scenarios against PostGIS.
 

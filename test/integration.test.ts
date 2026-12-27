@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { randomUUID } from 'node:crypto';
+import { createHmac,randomUUID } from 'node:crypto';
 import { setTimeout as wait } from 'node:timers/promises';
 import { after, before, test } from 'node:test';
 import { cleanup } from '../src/simulation-cleanup.js';
@@ -10,6 +10,7 @@ import { signWebhook } from '../src/payments.js';
 import { recoverOffline } from '../src/recovery.js';
 import { auth } from '../src/http.js';
 import { client,HttpFailure,type Credentials,type OrderResult,type Offer } from '../scripts/client.js';
+import { workload } from '../scripts/workload.js';
 
 const url = process.env.TEST_DATABASE_URL;
 if (!url) throw new Error('Set TEST_DATABASE_URL to a PostgreSQL database with PostGIS available');
@@ -79,7 +80,7 @@ test('exact evaluator fixtures, OpenAPI, and disabled evaluation endpoint',async
   await assert.rejects(http.offers({ ...result.riders[0],token:result.riders[1].token }),rejects('NOT_FOUND',404));
   const contract = await app.inject('/docs/json');
   assert.equal(contract.statusCode,200);
-  const { paths } = contract.json();
+  const { paths,components } = contract.json();
   const requiredRoutes = {
     '/healthz':['get'],
     '/healthz/worker':['get'],
@@ -102,6 +103,25 @@ test('exact evaluator fixtures, OpenAPI, and disabled evaluation endpoint',async
   for (const [path,methods] of Object.entries(requiredRoutes)) {
     for (const method of methods) assert.ok(paths[path]?.[method],`OpenAPI is missing ${method.toUpperCase()} ${path}`);
   }
+  for (const path of Object.keys(paths)) {
+    for (const method of Object.keys(paths[path])) {
+      const { responses } = paths[path][method];
+      const code = path==='/api/orders' && method==='post' ? 201 : 200;
+      const mime = path==='/metrics' ? 'text/plain' : path.endsWith('/track') ? 'text/event-stream' : 'application/json';
+      const schema = responses[code]?.content?.[mime]?.schema;
+      assert.ok(schema,`No ${code} ${mime} schema for ${method} ${path}`);
+      if (mime==='application/json') assert.ok(Object.keys(schema.properties).length);
+      else assert.equal(schema.type,'string');
+      const envelope = responses.default.content['application/json'].schema.properties.error;
+      assert.deepEqual(envelope.required.sort(),['code','message','request_id']);
+    }
+  }
+  assert.equal(components.schemas.TrackingSnapshot.properties.eta_seconds.nullable,true);
+  assert.ok(components.schemas.StatusEvent.required.includes('occurred_at'));
+  assert.ok(paths['/api/riders/{id}/offers/{offerId}/accept'].post.responses['409']);
+  const payment = paths['/api/payments/webhook'].post.requestBody.content['application/json'].schema;
+  assert.equal(payment.additionalProperties,false);
+  assert.equal(payment.properties.data.additionalProperties,false);
   const sig = paths['/api/payments/webhook'].post.parameters.find((p:{name:string})=>p.name==='x-signature');
   assert.equal(sig.required,true);
   const docs = await app.inject('/docs');
@@ -112,6 +132,41 @@ test('exact evaluator fixtures, OpenAPI, and disabled evaluation endpoint',async
     assert.equal((await disabled.inject({ method:'POST',url:'/api/eval/actors',payload:{} })).statusCode,404);
   } finally { await disabled.close(); }
   await db.query('DELETE FROM rider_locations WHERE rider_id=ANY($1::uuid[])',[result.riders.map(r => r.id)]);
+});
+
+test('webhook authenticates the exact bytes before strict validation and never consumes rejected events',async()=>{
+  const { customers:[customer],restaurants:[shop] } = await actors(0);
+  const order = await http.create(customer,shop);
+  const event = { id:'order-भुगतान-'+randomUUID(),type:'payment.succeeded',data:{ order_id:order.id,amount:order.total } };
+  const t = Math.floor(Date.now()/1000);
+  const raw = JSON.stringify(event,null,2)+'\n';
+  function send(payload:string|Buffer,signed=payload,mime='application/json; charset=utf-8') {
+    const mac = createHmac('sha256',secret).update(t+'.').update(signed).digest('hex');
+    return app.inject({ method:'POST',url:'/api/payments/webhook',payload,
+      headers:{ 'content-type':mime,'x-signature':`t=${t},v1=${mac}` } });
+  }
+  assert.equal((await send(raw+' ',raw)).statusCode,401);
+  await assert.rejects(http.send('POST','/api/payments/webhook',undefined,raw),rejects('INVALID_SIGNATURE',401));
+  assert.equal((await send('{',raw)).statusCode,401);
+  assert.equal((await send('{')).statusCode,400);
+  assert.equal((await send(Buffer.from([0xff]))).statusCode,400);
+  assert.equal((await send(raw,raw,'text/plain')).statusCode,415);
+  for (const bad of [
+    { ...event,metadata:{} },{ ...event,data:{...event.data,extra:true} },
+    { ...event,id:'   ' },{ ...event,id:'bad\u0000id' },{ ...event,type:'payment.failed' },
+    { ...event,data:{ order_id:order.id } },{ ...event,data:null },
+    ...[0,1.5,'1200',2147483648].map(amount=>({ ...event,data:{ ...event.data,amount } }))
+  ]) {
+    const response = await send(JSON.stringify(bad));
+    assert.equal(response.statusCode,400,response.body);
+    assert.equal(response.json().error.code,'VALIDATION_ERROR');
+    assert.ok(response.json().error.request_id);
+  }
+  assert.equal((await http.order(customer,order.id)).payment_status,'PENDING');
+  assert.equal((await db.query('SELECT 1 FROM payment_events WHERE order_id=$1',[order.id])).rowCount,0);
+  assert.deepEqual((await send(raw)).json(),{received:true});
+  assert.equal((await send(raw)).json().error.code,'PAYMENT_REPLAY');
+  await http.status(customer,order.id,'CANCELLED');
 });
 
 test('concurrent idempotency, access checks, strict transitions and signed payment replays',async () => {
@@ -611,6 +666,37 @@ async function trackingNow(customer:Credentials,id:string) {
   } finally { await stream.return(undefined); }
 }
 
+test('accept is idempotent while active, but neither cancellation nor delivery leaves a live assignment',async()=>{
+  const center = {lat:31,lng:72};
+  const {riders:[rider],customers:[buyer],restaurants:[shop]} =
+    await http.actors({near:center,riders:1,rider_capacity:1,customers:1,restaurants:1});
+  for (const terminal of ['CANCELLED','DELIVERED']) {
+    const order = await ready(buyer,shop,center);
+    await dispatchNext(order.id);
+    const offer = await findOffer(rider,order.id);
+    const first = await http.accept(rider,offer);
+    await db.query("UPDATE offers SET expires_at=now()-interval '1 second' WHERE id=$1",[offer.offer_id]);
+    assert.deepEqual(await http.accept(rider,offer),first);
+    const closer = terminal==='DELIVERED' ? rider : shop;
+    if (terminal==='DELIVERED') {
+      await http.status(rider,order.id,'PICKED_UP');
+      assert.deepEqual(await http.accept(rider,offer),first);
+    }
+    const closed = await http.status(closer,order.id,terminal);
+    assert.equal(closed.rider_id,null);
+    assert.deepEqual(await http.status(closer,order.id,terminal),closed);
+    await Promise.all(Array.from({length:4},() =>
+      assert.rejects(http.accept(rider,offer),rejects('OFFER_UNAVAILABLE'))));
+    assert.deepEqual(await http.order(buyer,order.id),closed);
+    assert.deepEqual((await route(rider)).stops,[]);
+    const tracking = await trackingNow(buyer,order.id);
+    assert.equal(tracking.assignment,'closed');
+    assert.equal(tracking.rider_id,null);
+    const history = await db.query('SELECT offer_id FROM assignments WHERE order_id=$1',[order.id]);
+    assert.deepEqual(history.rows,[{offer_id:offer.offer_id}]);
+  }
+});
+
 test('shared pickup, shortest drop order, private ETA and releasing a completed stop',async () => {
   const pickup = { lat:10,lng:70 };
   const { riders:[rider,other],customers:[a,b],restaurants:[restaurant] } =
@@ -645,6 +731,61 @@ test('shared pickup, shortest drop order, private ETA and releasing a completed 
   assert.equal((await route(rider)).batched,false);
   await http.status(rider,far.id,'DELIVERED');
   assert.deepEqual((await route(rider)).stops,[]);
+});
+
+test('ETA error counts one observed departure per tracked order across subscribers, moves and reconnects',async()=>{
+  const admin=await adminActor();
+  for (const kind of ['solo','batched']) {
+    const center={lat:kind==='solo'?32:33,lng:73};
+    const { customers:[buyer],restaurants:[shop],riders:[rider] } =
+      await http.actors({ near:center,riders:1,rider_capacity:2,customers:1,restaurants:1 });
+    const metrics=async()=>{
+      const result=await app.inject({url:'/metrics',headers:{authorization:'Bearer '+admin.token}});
+      assert.equal(result.statusCode,200);
+      const read=(suffix:string)=>{
+        const start=`tomato_eta_absolute_error_seconds_${suffix}{route_type="${kind}"} `;
+        const line=result.body.split('\n').find(s=>s.startsWith(start));
+        return line ? Number(line.slice(start.length)) : 0;
+      };
+      return {count:read('count'),sum:read('sum')};
+    };
+    const before=await metrics();
+    const assign=async(lat:number)=>{
+      const order=await ready(buyer,shop,{...center,lat});
+      await dispatchNext(order.id);
+      await http.accept(rider,await findOffer(rider,order.id));
+      return order.id;
+    };
+    const id=await assign(center.lat+0.02);
+    const companion=kind==='batched' ? await assign(center.lat+0.01) : null;
+    await http.status(rider,id,'PICKED_UP');
+    if (companion) await http.status(rider,companion,'PICKED_UP');
+    const streams=[1,2].map(()=>http.track(buyer,id,AbortSignal.timeout(6000)));
+    try {
+      const initial=(await streams[0].next()).value;
+      assert.ok(initial?.as_of && initial.eta_at && initial.eta_seconds);
+      assert.equal(Date.parse(initial.eta_at)-Date.parse(initial.as_of),initial.eta_seconds*1000);
+      await http.ping(rider,{...center,lat:center.lat+0.008});
+      const later=(await streams[1].next()).value;
+      assert.ok(later?.eta_seconds && later.eta_seconds<initial.eta_seconds);
+      if (companion) await http.status(rider,companion,'DELIVERED');
+      await http.status(rider,id,'DELIVERED');
+      for(const stream of streams) {
+        let final;
+        for await (const event of stream) final=event;
+        assert.equal(final?.status,'DELIVERED');
+      }
+      assert.equal((await trackingNow(buyer,id)).eta_seconds,0);
+      const {rows:[delivery]}=await db.query(
+        "SELECT occurred_at FROM order_events WHERE order_id=$1 AND status='DELIVERED'",[id]);
+      const after=await metrics();
+      assert.equal(after.count-before.count,1);
+      const expected=Math.abs(Date.parse(initial.eta_at)-delivery.occurred_at.getTime())/1000;
+      assert.ok(Math.abs(after.sum-before.sum-expected)<0.002);
+    } finally {
+      await Promise.all(streams.map(s=>s.return(undefined)));
+    }
+  }
 });
 
 async function pendingPair(lat:number) {
@@ -1074,5 +1215,21 @@ test('cleanup previews only old simulator fixtures, refunds once and isolates ot
   for (const id of [fresh,other,unrelated]) {
     assert.equal((await http.order(customer,id)).status,'READY');
     await http.status(restaurant,id,'CANCELLED');
+  }
+});
+
+test('burst cleanup matches the tagged destination and rejects mismatched and malformed tags',async()=>{
+  const plan=workload('burst',near,100,300,120);
+  const {shop,delivery}=plan.orders[117];
+  const {customers:[buyer],restaurants:[store]}=await http.actors({...plan.areas[shop],riders:0});
+  const run=randomUUID();
+  const orders=await Promise.all(['117','118','x'].map(index=>
+    http.create(buyer,store,`tomato-sim-burst:${run}:${index}`,delivery)));
+  await db.query("UPDATE orders SET updated_at=now()-interval '2 hours' WHERE id=ANY($1::uuid[])",[orders.map(o=>o.id)]);
+  assert.equal((await cleanup(db,{run,apply:true})).cancelled,1);
+  assert.equal((await http.order(buyer,orders[0].id)).status,'CANCELLED');
+  for(const order of orders.slice(1)) {
+    assert.equal((await http.order(buyer,order.id)).status,'PLACED');
+    await http.status(buyer,order.id,'CANCELLED');
   }
 });
