@@ -3,13 +3,16 @@ import { randomUUID } from 'node:crypto';
 import { setTimeout as wait } from 'node:timers/promises';
 import { parseArgs } from 'node:util';
 import type { Pool } from 'pg';
+import { workload } from './workload.js';
 import { remoteTransport } from './transport.js';
 import { buildApi } from '../src/api.js';
 import { openDb,migrate } from '../src/db.js';
 import { runWorker } from '../src/dispatch.js';
-import { client,HttpFailure,type ClientTransport,type OrderResult } from './client.js';
+import { client,HttpFailure,type ClientTransport,type Credentials,type OrderResult } from './client.js';
+import { settleTrips,type PendingTrip } from './settle.js';
 
 const { values } = parseArgs({ options:{
+  scenario:{ type:'string',default:'standard' },
   orders:{ type:'string',default:'200' },riders:{ type:'string',default:'100' },
   seconds:{ type:'string',default:'90' },local:{ type:'boolean',default:false },
   lat:{ type:'string',default:'12.9716' },lng:{ type:'string',default:'77.5946' }
@@ -22,9 +25,12 @@ assert.ok(Number.isInteger(riders) && riders > 0 && riders <= 500,'Invalid rider
 assert.ok(Number.isInteger(seconds) && seconds >= 30 && seconds <= 1800,'Invalid duration');
 const secret = process.env.PAYMENT_WEBHOOK_SECRET ?? 'whsec_aiopen_r2_test';
 const near = { lat:Number(values.lat),lng:Number(values.lng) };
-assert.ok(Number.isFinite(near.lat) && Math.abs(near.lat) <= 89.98 &&
-  Number.isFinite(near.lng) && Math.abs(near.lng) <= 179.98,'Invalid simulator pickup coordinates');
-const deliveryPoint = { lat:near.lat+0.01,lng:near.lng+0.01 };
+const mode = values.scenario;
+assert.ok(mode==='standard' || mode==='burst','Choose --scenario standard or burst');
+const margin = mode==='burst' ? 0.03 : 0.02;
+assert.ok(Number.isFinite(near.lat) && Math.abs(near.lat) <= 90-margin &&
+  Number.isFinite(near.lng) && Math.abs(near.lng) <= 180-margin,'Invalid simulator pickup coordinates');
+const plan = workload(mode,near,riders,count,seconds);
 const locationInterval = 5000;
 // Stagger the fleet at up to 80 polls/second. A rider handles at most one poll at a time.
 const offerInterval = Math.max(1250,Math.ceil(riders*1000/80));
@@ -37,16 +43,19 @@ function p95(samples:number[]) {
 
 async function scenario(base:string, db?:Pool, transport?:ClientTransport) {
   const api = client(base,secret,transport);
-  const actors = await api.actors({ riders,customers:1,restaurants:1,near,rider_capacity:2 });
-  const customer = actors.customers[0];
-  const restaurant = actors.restaurants[0];
+  const groups = await Promise.all(plan.areas.map(area => api.actors(area)));
+  const customers = groups.flatMap(group=>group.customers);
+  const fleet = groups.flatMap((group,i)=>group.riders.map(rider=>({ rider,center:plan.areas[i].near })));
   const runId = randomUUID();
   console.error('Simulation run',runId);
-  const unfinished = new Set<string>();
+  const unfinished = new Map<string,PendingTrip>();
+  const unconfirmedCreates = new Set<number>();
   const clock = performance.now();
   const deadline = clock+seconds*1000;
-  const spread = (seconds-20)*1000/Math.max(1,count-1);
   const stop = new AbortController();
+  const interrupt = () => stop.abort(new Error('Simulation interrupted'));
+  process.once('SIGINT',interrupt);
+  process.once('SIGTERM',interrupt);
   const assignments = new Map<string,string>();
   const readyOrders:OrderResult[] = [];
   const streams:Promise<void>[] = [];
@@ -77,7 +86,7 @@ async function scenario(base:string, db?:Pool, transport?:ClientTransport) {
     try { await wait(milliseconds,undefined,{ signal:stop.signal }); }
     catch (error) { if (!stop.signal.aborted) throw error; }
   }
-  async function subscribe(order:OrderResult) {
+  async function subscribe(order:OrderResult,customer:Credentials) {
     const incoming = api.track(customer,order.id,stop.signal);
     const initial = await incoming.next();
     assert.equal(initial.value?.status,'PLACED','A new subscription must start with the current order');
@@ -112,14 +121,14 @@ async function scenario(base:string, db?:Pool, transport?:ClientTransport) {
     }
   }
 
-  const motion = Promise.all(actors.riders.map(async (rider,index) => {
-    await pause(locationInterval*index/actors.riders.length);
+  const motion = Promise.all(fleet.map(async ({rider,center},index) => {
+    await pause(locationInterval*index/fleet.length);
     let tick = 0;
     while (!stop.signal.aborted) {
       const started = performance.now();
       await api.ping(rider,{
-        lat:near.lat + 0.004*Math.sin(index+tick*0.7),
-        lng:near.lng + 0.004*Math.cos(index+tick*0.7)
+        lat:center.lat + 0.004*Math.sin(index+tick*0.7),
+        lng:center.lng + 0.004*Math.cos(index+tick*0.7)
       });
       tick++;
       const elapsed = performance.now()-started;
@@ -128,9 +137,9 @@ async function scenario(base:string, db?:Pool, transport?:ClientTransport) {
     }
   })).catch(recordFailure);
 
-  const fulfillment = actors.riders.map(async (rider,index) => {
+  const fulfillment = fleet.map(async ({rider},index) => {
     const inTransit = new Set<Promise<void>>();
-    await pause(offerInterval*index/actors.riders.length);
+    await pause(offerInterval*index/fleet.length);
     while (!stop.signal.aborted) {
       // The worker can offer an order before the restaurant receives its READY response.
       if (assignments.size === readyStarted.size) {
@@ -162,11 +171,11 @@ async function scenario(base:string, db?:Pool, transport?:ClientTransport) {
         readyToAcceptMs.push(performance.now()-readyAt);
         return { offer,readyAt };
       }));
-      await Promise.all(accepted.map(async reservation => {
-        if (!reservation) return;
+      const pickups = accepted.map(async reservation => {
+        if (!reservation || stop.signal.aborted) return;
         const { offer,readyAt } = reservation;
+        unfinished.get(offer.order_id)!.rider = rider;
         await api.status(rider,offer.order_id,'PICKED_UP');
-        unfinished.delete(offer.order_id);
         const pickedUp = performance.now();
         readyToPickupMs.push(pickedUp-readyAt);
         lastPickup = Number(((pickedUp-clock)/1000).toFixed(3));
@@ -174,6 +183,7 @@ async function scenario(base:string, db?:Pool, transport?:ClientTransport) {
           if (stop.signal.aborted) return;
           const started = performance.now();
           await api.status(rider,offer.order_id,'DELIVERED');
+          unfinished.delete(offer.order_id);
           const delivered = performance.now();
           deliveryMs.push(delivered-started);
           lastDelivery = Number(((delivered-clock)/1000).toFixed(3));
@@ -185,21 +195,28 @@ async function scenario(base:string, db?:Pool, transport?:ClientTransport) {
         });
         inTransit.add(delivery);
         deliveries.set(offer.order_id,delivery);
-      }));
+      });
+      // Wait for sibling pickups even if one fails, before inspecting states.
+      await Promise.all(pickups.map(p=>p.catch(error=>stop.abort(error))));
       // Poll on a fixed cadence, including the network round trip. Never overlap a rider's polls.
       await pause(Math.max(0,offerInterval-(performance.now()-pollStarted)));
     }
   });
   const consumers = Promise.all(fulfillment).catch(recordFailure);
-  const producers = Array.from({ length:count },async (_,index) => {
-    await pause(spread*index);
+  const tag = mode==='burst' ? 'tomato-sim-burst' : 'tomato-sim';
+  const producers = plan.orders.map(async ({ shop,customer:buyer,at,delivery },index) => {
+    await pause(at);
     if (stop.signal.aborted) return;
     const started = performance.now();
-    const order = await api.create(customer,restaurant,`tomato-sim:${runId}:${index}`,deliveryPoint);
-    unfinished.add(order.id);
+    const restaurant = groups[shop].restaurants[0];
+    const customer = customers[buyer];
+    unconfirmedCreates.add(index);
+    const order = await api.create(customer,restaurant,`${tag}:${runId}:${index}`,delivery);
+    unconfirmedCreates.delete(index);
+    unfinished.set(order.id,{customer,restaurant});
     if (stop.signal.aborted) return;
     // Payment changes payment_status only. Keep PLACED until both operations complete.
-    await Promise.all([subscribe(order),api.payment(order)]);
+    await Promise.all([subscribe(order,customer),api.payment(order)]);
     await api.status(restaurant,order.id,'ACCEPTED');
     readyStarted.set(order.id,performance.now());
     await api.status(restaurant,order.id,'READY');
@@ -233,6 +250,9 @@ async function scenario(base:string, db?:Pool, transport?:ClientTransport) {
       const ids = readyOrders.map(order => order.id);
       const { rows:[totals] } = await db.query(
         `SELECT count(*)::integer AS delivered,
+           count(DISTINCT o.restaurant_id)::integer AS restaurants,
+           count(DISTINCT o.customer_id)::integer AS customers,
+           count(DISTINCT o.delivery::geometry)::integer AS destinations,
            count(a.order_id)::integer AS assignments,
            (count(a.order_id) - count(DISTINCT a.order_id))::integer AS duplicate_assignments,
            count(p.order_id)::integer AS payments,
@@ -247,6 +267,20 @@ async function scenario(base:string, db?:Pool, transport?:ClientTransport) {
       );
       for (const key of ['delivered','assignments','payments']) assert.equal(totals[key],count,key);
       assert.equal(totals.duplicate_assignments,0);
+      assert.equal(totals.restaurants,Math.min(groups.length,count));
+      assert.equal(totals.customers,Math.min(customers.length,count));
+      assert.equal(totals.destinations,mode==='burst' ? count : 1);
+      // The current assignment PK alone cannot detect overlaps across requeues.
+      const { rows:[history] } = await db.query(
+        `WITH reservations AS (
+           SELECT created_at,ended_at,
+             max(coalesce(ended_at,'infinity')) OVER
+               (PARTITION BY order_id ORDER BY created_at,id ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING) AS prior_end
+           FROM offers WHERE order_id=ANY($1::uuid[])
+         ) SELECT count(*) FILTER (WHERE prior_end>created_at)::int AS overlapping_offers,
+                  count(*) FILTER (WHERE ended_at IS NULL)::int AS unclosed_offers FROM reservations`,[ids]);
+      assert.equal(history.overlapping_offers,0);
+      assert.equal(history.unclosed_offers,0);
       const { rows:[capacity] } = await db.query(
         `WITH e AS (
            SELECT rider_id,created_at AS at,1 AS delta FROM offers WHERE order_id=ANY($1::uuid[])
@@ -265,38 +299,40 @@ async function scenario(base:string, db?:Pool, transport?:ClientTransport) {
       assert.ok(capacity.peak_slots <= 2,'Rider capacity violated');
       const backlog = await db.query('SELECT 1 FROM dispatch_jobs WHERE order_id=ANY($1::uuid[])',[ids]);
       assert.equal(backlog.rowCount,0,'Dispatch backlog must drain');
-      audit = { ...totals,...capacity };
+      audit = { ...totals,...capacity,...history };
     }
 
     console.log(JSON.stringify({
-      orders:count,riders,seconds:Number(((performance.now()-clock)/1000).toFixed(2)),
+      scenario:mode,orders:count,riders,seconds:Number(((performance.now()-clock)/1000).toFixed(2)),
       completed,assigned:assignments.size,...timings(),expired_offers:expiredOffers,tracking_samples:tracking.size,pings:pingMs.length,p95_ping_ms:p95(pingMs),
       p95_movement_sse_ms:p95(etaLag),database_audit:db ? audit : 'unavailable in remote mode'
     },null,2));
   } catch (error) {
     progress();
     console.error(timings());
+    if (db) {
+      console.error('API database pool', {total:db.totalCount,idle:db.idleCount,waiting:db.waitingCount});
+      try {
+        const {rows:[queue]}=await db.query(`SELECT count(*) AS jobs,
+          count(*) FILTER (WHERE lease_until>now()) AS leased,
+          count(*) FILTER (WHERE run_at<=now()) AS due,
+          max(extract(epoch FROM now()-run_at)) FILTER (WHERE run_at<=now()) AS oldest_due_seconds
+          FROM dispatch_jobs`);
+        console.error('Dispatch queue',queue);
+      } catch { console.error('Queue statistics unavailable'); }
+    }
     throw error;
   } finally {
     clearInterval(timer);
     stop.abort();
     await Promise.allSettled([...producers,motion,consumers,...fulfillment]);
     await Promise.allSettled([...streams,...deliveries.values()]);
-    // A remote failure must not leave our READY orders competing with the next run.
-    // Only use this run's restaurant credentials. Never force a terminal transition.
-    if (!db && unfinished.size) {
-      const pending = [...unfinished];
-      let cancelled = 0;
-      await Promise.all(Array.from({length:4},async () => {
-        while (pending.length) {
-          const id = pending.pop()!;
-          try {
-            await api.status(restaurant,id,'CANCELLED');
-            cancelled++;
-          } catch { /* A racing pickup is protected by the normal state machine. */ }
-        }
-      }));
-      console.error('Run cleanup', { runId,cancelled,remaining:unfinished.size-cancelled });
+    process.off('SIGINT',interrupt);
+    process.off('SIGTERM',interrupt);
+    // Scoring has ended. Never add these deliveries to the result.
+    if (!db && (unfinished.size || unconfirmedCreates.size)) {
+      const report = await settleTrips(api,unfinished);
+      console.error('Run cleanup', { runId,...report,unconfirmedCreates:[...unconfirmedCreates] });
     }
   }
 }

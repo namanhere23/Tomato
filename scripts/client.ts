@@ -7,6 +7,7 @@ export type Actors = { riders:(Credentials & { capacity:number })[]; restaurants
 export type OrderResult = { id:string; status:string; total:number; payment_status:string; rider_id:string | null };
 export type Offer = { offer_id:string; order_id:string };
 export type Tracking = { status:string; order_id:string; occurred_at?:string; eta_seconds?:number | null;
+  as_of?:string; eta_at?:string | null; location_age_seconds?:number | null;
   assignment?:string; location?:{ lat:number; lng:number; received_at:string } | null; stale?:boolean; rider_id?:string | null };
 export class HttpFailure extends Error {
   constructor(readonly status:number,readonly data:{ error?:{ code:string } },method:string,path:string) {

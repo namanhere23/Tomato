@@ -2,7 +2,8 @@ import assert from 'node:assert/strict';
 import { createHmac,randomUUID } from 'node:crypto';
 import { setTimeout as wait } from 'node:timers/promises';
 import { after, before, test } from 'node:test';
-import { cleanup } from '../src/simulation-cleanup.js';
+import { cleanup,finishPickups } from '../src/simulation-cleanup.js';
+import { settleTrips } from '../scripts/settle.js';
 import { buildApi } from '../src/api.js';
 import { openDb,migrate } from '../src/db.js';
 import { claimJobs,processJob,runWorker } from '../src/dispatch.js';
@@ -1231,5 +1232,67 @@ test('burst cleanup matches the tagged destination and rejects mismatched and ma
   for(const order of orders.slice(1)) {
     assert.equal((await http.order(buyer,order.id)).status,'PLACED');
     await http.status(buyer,order.id,'CANCELLED');
+  }
+});
+
+test('remote shutdown settles known trips, refuses a different rider and is idempotent',async()=>{
+  const center={lat:38,lng:79};
+  const {customers:[customer],restaurants:[restaurant],riders:[rider,other]}=
+    await http.actors({near:center,riders:2,customers:1,restaurants:1,rider_capacity:1});
+  await http.ping(other,{...center,lat:38.02});
+  const trip=await ready(customer,restaurant);
+  await dispatchNext(trip.id);
+  await http.accept(rider,await findOffer(rider,trip.id));
+  await http.status(rider,trip.id,'PICKED_UP');
+  const waiting=await http.create(customer,restaurant);
+  await http.payment(waiting);
+  const refused=await settleTrips(http,new Map([[trip.id,{customer,restaurant,rider:other}]]));
+  assert.deepEqual(refused.unresolved,[trip.id]);
+  assert.equal((await http.order(customer,trip.id)).status,'PICKED_UP');
+  const pending=new Map([[trip.id,{customer,restaurant,rider}],[waiting.id,{customer,restaurant,rider}]]);
+  assert.deepEqual(await settleTrips(http,pending),{finished:1,cancelled:1,alreadyClosed:0,unresolved:[]});
+  assert.equal((await http.order(customer,trip.id)).status,'DELIVERED');
+  assert.equal((await http.order(customer,waiting.id)).payment_status,'REFUNDED');
+  assert.equal((await settleTrips(http,pending)).alreadyClosed,2);
+});
+
+test('pickup recovery requires the exact run, fixture, inactive rider and open incident, then finishes once',async()=>{
+  const run=randomUUID();
+  await assert.rejects(finishPickups(db,'%',true),/UUID/);
+  const setup=async(lat:number,key:string,offset=0.01)=>{
+    const center={lat,lng:79};
+    const {customers:[buyer],restaurants:[shop],riders:[rider]}=
+      await http.actors({near:center,riders:1,customers:1,restaurants:1,rider_capacity:1});
+    const {id}=await http.create(buyer,shop,key,{lat:lat+offset,lng:79.01});
+    await http.payment(await http.order(buyer,id));
+    await http.status(shop,id,'ACCEPTED');
+    await http.status(shop,id,'READY');
+    await dispatchNext(id);
+    await http.accept(rider,await findOffer(rider,id));
+    await http.status(rider,id,'PICKED_UP');
+    await db.query("UPDATE orders SET updated_at=now()-interval '2 hours' WHERE id=$1",[id]);
+    await db.query("UPDATE rider_locations SET received_at=now()-interval '2 hours' WHERE rider_id=$1",[rider.id]);
+    return {id,rider,buyer,center};
+  };
+  const correct=await setup(39,`tomato-sim:${run}:1`);
+  const other=await setup(40,`tomato-sim:${randomUUID()}:2`);
+  const mismatch=await setup(41,`tomato-sim:${run}:3`,0.013);
+  const back=await setup(42,`tomato-sim:${run}:4`);
+  assert.equal((await finishPickups(db,run,true)).finished,0);
+  await recoverOffline(db);
+  await http.ping(back.rider,back.center);
+  assert.equal((await cleanup(db,{run,apply:true})).cancelled,0);
+  assert.deepEqual((await finishPickups(db,run)).order_ids,[correct.id]);
+  assert.equal((await http.order(correct.buyer,correct.id)).status,'PICKED_UP');
+  const results=await Promise.all([finishPickups(db,run,true),finishPickups(db,run,true)]);
+  assert.equal(results[0].finished+results[1].finished,1);
+  assert.equal((await finishPickups(db,run)).eligible,0);
+  assert.equal((await http.order(correct.buyer,correct.id)).status,'DELIVERED');
+  assert.equal((await db.query("SELECT FROM order_events WHERE order_id=$1 AND status='DELIVERED'",[correct.id])).rowCount,1);
+  assert.equal((await db.query('SELECT FROM rider_incidents WHERE order_id=$1 AND resolved_at IS NULL',[correct.id])).rowCount,0);
+  assert.deepEqual((await route(correct.rider)).stops,[]);
+  for (const trip of [other,mismatch,back]) {
+    assert.equal((await http.order(trip.buyer,trip.id)).status,'PICKED_UP');
+    await http.status(trip.rider,trip.id,'DELIVERED');
   }
 });

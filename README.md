@@ -192,7 +192,7 @@ Payment and the initial PLACED tracking snapshot run concurrently. Both must suc
 
 Each delivery waits 11 seconds after pickup confirmation. Only successful delivery responses received by the deadline count. The simulator prints progress every 15 seconds and reports the last pickup and delivery times relative to the scenario start. Client-side READY timings start when the restaurant sends the request and include network time. The additional local database audit measures from the stored READY timestamp. Tracking checks may finish after the delivery deadline.
 
-A failed run can leave READY orders seeking riders or picked-up orders awaiting delivery. To isolate a rerun, set `--lat` and `--lng` to a pickup point outside the previous dispatch radius. This changes only the simulated coordinates.
+After a failure or interruption, wait for the remote cleanup report. To isolate a rerun, set `--lat` and `--lng` to a pickup point outside the previous dispatch radius. This changes only the simulated coordinates.
 
 The **Tomato Live deployment test** in GitHub Actions is manual. Run it on `main` after Northflank has finished deploying. It sends three consecutive 300-order trials to the evaluation API, stops on failure and records run IDs in the logs. It creates real test records, so avoid overlapping it with another evaluation or restarting the API during the run. Leave at least 60 seconds between workflow runs for earlier riders to go offline. This check observes assignments and SSE over HTTP. Use the local simulator for a direct SQL audit.
 
@@ -213,7 +213,9 @@ Build the root Dockerfile from the same Git commit for both services in one proj
 
 ## Clean up abandoned simulations
 
-Local runs use disposable schemas. Remote runs print a run UUID, tag idempotency keys and attempt cancellation of unfinished pre-pickup orders when a run exits with an error. A process kill or lost network can bypass that step.
+Local runs use disposable schemas. Remote runs print a run UUID and tag idempotency keys. On an error, SIGINT or SIGTERM the simulator stops scoring and checks the current state of its own orders. It requests cancellation before pickup and completes a simulated pickup only with the assigned test rider's credentials. These cleanup deliveries never count toward the test result. A failed trial still exits with an error.
+
+Keep the run UUID if the report lists unresolved order IDs or unconfirmed creation indexes. A timeout can occur after the server commits an order. A forced kill or a network outage can also interrupt cleanup. Commands with `--run` list the recorded status counts and open incidents for that run, including trips that are ineligible for cleanup.
 
 In the **evaluation API container shell**, preview candidates with the command below. This is a local operator command and has no public HTTP endpoint.
 
@@ -227,6 +229,19 @@ Review the run, customer, restaurant and count. Only matching fixture orders unc
 node dist/scripts/cleanup.js --run RUN_UUID
 node dist/scripts/cleanup.js --run RUN_UUID --apply
 ```
+
+### Recover picked-up test orders
+
+Only use this separate mode on an isolated evaluator deployment with `ENABLE_EVAL_HOOKS=true` after confirming the simulation has stopped. Supply the exact UUID from the failed run. Start with the first command and review the eligible IDs. The second command records those eligible synthetic trips as DELIVERED, releases their route slots and closes the associated offline incidents. Use the first command again to verify the remaining counts.
+
+```sh
+node dist/scripts/cleanup.js --run RUN_UUID --finish-pickups
+node dist/scripts/cleanup.js --run RUN_UUID --finish-pickups --apply
+```
+
+Pickup recovery requires the simulator key, meal, price, destination, successful payment, accepted assignment and an open offline-in-transit incident. Both the order and the rider's last ping must be at least five minutes old. Eligibility is checked again under locks. Never run this against real deliveries. This mode does not cancel orders or refund payments.
+
+### Legacy pre-pickup cleanup
 
 Older simulations have no run tag. A blank run in the preview is a possible match only. Verify the customer and restaurant against the original simulation before applying. Skip any uncertain group. For these older orders the tool additionally requires a UUID idempotency key, READY state and at least three dispatch misses.
 
